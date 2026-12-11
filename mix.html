@@ -296,7 +296,8 @@ const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 let currentUser = null;
-let wardrobeItems = [];      // đọc read-only từ app_data
+let wardrobeItems = [];      // đồ đang dùng, đọc read-only từ app_data
+let allItems = [];           // cả đồ đã vào Lưu trữ, để mix cũ vẫn hiện đúng tên
 let outfits = [];            // từ bảng outfits
 let editingOutfitId = null;
 
@@ -316,9 +317,46 @@ function iconForItem(item){
   }
 }
 // Ảnh thật của item luôn ưu tiên; icon line-art chỉ là fallback khi chưa có ảnh.
+// Ảnh đã chuyển lên kho ảnh riêng tư (Supabase Storage) có dạng "sb:<đường dẫn>",
+// hiện qua link có hạn xin theo lô. Ảnh cũ dạng base64 hiện như trước.
+const IMG_BUCKET = 'clothes99-images';
+const IMG_PREFIX = 'sb:';
+const _signed = new Map();
+const _signFailed = new Set();
+let _signQueue = new Set();
+let _signTimer = null;
+function imgTag(ref, alt) {
+  if (typeof ref !== 'string' || !ref.startsWith(IMG_PREFIX)) {
+    return `<img src="${escHtml(ref)}" alt="${escHtml(alt || '')}">`;
+  }
+  const path = ref.slice(IMG_PREFIX.length);
+  const url = _signed.get(path);
+  if (!url && !_signFailed.has(path)) {
+    _signQueue.add(path);
+    clearTimeout(_signTimer);
+    _signTimer = setTimeout(signPendingImages, 0);
+  }
+  return `<img data-sb-path="${escHtml(path)}"${url ? ` src="${escHtml(url)}"` : ''} alt="${escHtml(alt || '')}" style="${url ? '' : 'visibility:hidden'}">`;
+}
+async function signPendingImages() {
+  const paths = [..._signQueue];
+  _signQueue = new Set();
+  if (!paths.length) return;
+  const { data, error } = await sb.storage.from(IMG_BUCKET).createSignedUrls(paths, 7 * 24 * 3600);
+  if (error || !Array.isArray(data)) { paths.forEach(p => _signFailed.add(p)); return; }
+  data.forEach(d => {
+    if (d && d.signedUrl && !d.error) _signed.set(d.path, d.signedUrl);
+    else if (d && d.path) _signFailed.add(d.path);
+  });
+  document.querySelectorAll('img[data-sb-path]').forEach(img => {
+    const url = _signed.get(img.dataset.sbPath);
+    if (url && img.getAttribute('src') !== url) { img.src = url; img.style.visibility = ''; }
+  });
+}
+
 function thumbInner(item) {
   if (!item) return '';
-  if (item.imageUrls && item.imageUrls[0]) return `<img src="${escHtml(item.imageUrls[0])}" alt="${escHtml(item.name||'')}">`;
+  if (item.imageUrls && item.imageUrls[0]) return imgTag(item.imageUrls[0], item.name);
   return iconHtml(iconForItem(item));
 }
 
@@ -353,7 +391,8 @@ function showToast(msg, duration=2400) {
 function openModal(id) { document.getElementById(id).classList.add('open'); }
 function closeModal(id) { document.getElementById(id).classList.remove('open'); }
 function closeModalOutside(e, id) { if (e.target === e.currentTarget) closeModal(id); }
-function getItem(id) { return wardrobeItems.find(i => i.id === id); }
+function getItem(id) { return allItems.find(i => i.id === id); }
+function isArchived(item) { return item && item.status === 'DECLUTTERED'; }
 
 // ═══════════════════════════════════════════
 //  AUTH GATE — dùng chung phiên đăng nhập với index.html (cùng domain)
@@ -383,9 +422,11 @@ async function loadWardrobe() {
     console.error('Không đọc được app_data:', error.message);
     showToast('⚠ Không tải được tủ đồ, thử tải lại trang');
     wardrobeItems = [];
+    allItems = [];
     return;
   }
   const items = (data && data.data && Array.isArray(data.data.items)) ? data.data.items : [];
+  allItems = items;
   wardrobeItems = items.filter(i => i.status === 'ACTIVE');
 }
 
@@ -624,7 +665,7 @@ function openOutfitDetail(id) {
       <div class="detail-thumb">${it?thumbInner(it):'❓'}</div>
       <div>
         <div class="detail-slotlabel">${def.label}</div>
-        <div class="detail-itemname">${it?escHtml(it.name):'(món đã bị xoá khỏi tủ đồ)'}</div>
+        <div class="detail-itemname">${it?escHtml(it.name):'(món đã bị xoá khỏi tủ đồ)'}${isArchived(it)?' <span style="color:var(--text-muted);font-weight:400">(đã chuyển vào Lưu trữ)</span>':''}</div>
       </div>
     </div>`;
   }).join('');
@@ -676,11 +717,14 @@ async function deleteOutfit(id) {
 async function markOutfitWorn(id) {
   const o = outfits.find(x => x.id === id);
   if (!o) return;
-  const itemIds = flattenSlotIds(o.slots||{});
-  if (!itemIds.length) { showToast('Mix này chưa có món nào để ghi nhận'); return; }
+  // Món đã bán/cho/bỏ thì không ghi lượt mặc nữa
+  const allIds = flattenSlotIds(o.slots||{});
+  const itemIds = allIds.filter(id => { const it = getItem(id); return it && !isArchived(it); });
+  if (!itemIds.length) { showToast('Mix này không còn món nào trong tủ đồ để ghi nhận'); return; }
 
-  // Ghi lượt dùng vào app_data bằng "khoá lạc quan" theo updated_at: nếu trang chính (index.html)
-  // vừa lưu trong lúc mình đang xử lý thì đọc lại bản mới nhất rồi thử lại — không bao giờ ghi đè mù.
+  // Chỉ ghi khi cloud vẫn đúng là bản vừa đọc. Trang chính hay máy khác vừa lưu
+  // trong lúc này thì đọc lại bản mới nhất rồi thử lại, không ghi đè mất thay đổi của họ.
+  const logId = genId();
   let saved = false;
   for (let attempt = 0; attempt < 4 && !saved; attempt++) {
     const { data, error } = await sb.from('app_data').select('data, updated_at').eq('user_id', currentUser.id).maybeSingle();
@@ -691,30 +735,24 @@ async function markOutfitWorn(id) {
     const appData = data.data;
     if (!Array.isArray(appData.usageLogs)) appData.usageLogs = [];
     appData.usageLogs.push({
-      id: genId(),
+      id: logId,
       itemIds,
       usedAt: new Date().toISOString(),
       notes: 'Mix: ' + o.name,
       createdAt: new Date().toISOString(),
     });
-    appData._updatedAt = new Date().toISOString();
 
-    let q = sb.from('app_data')
-      .update({ data: appData, updated_at: new Date().toISOString() })
-      .eq('user_id', currentUser.id);
-    if (data.updated_at) q = q.eq('updated_at', data.updated_at);
+    let q = sb.from('app_data').update({ data: appData, updated_at: new Date().toISOString() }).eq('user_id', currentUser.id);
+    q = data.updated_at ? q.eq('updated_at', data.updated_at) : q.is('updated_at', null);
     const { data: upd, error: upErr } = await q.select('updated_at');
     if (upErr) {
       console.error(upErr);
       showToast('⚠ Ghi nhận thất bại: ' + upErr.message);
       return;
     }
-    saved = !!(upd && upd.length);   // 0 dòng = có người khác vừa ghi → vòng lặp đọc lại và thử tiếp
+    saved = !!(upd && upd.length); // 0 dòng: vừa có nơi khác ghi, vòng lặp đọc lại và thử tiếp
   }
-  if (!saved) {
-    showToast('⚠ Dữ liệu đang thay đổi liên tục, vui lòng thử lại');
-    return;
-  }
+  if (!saved) { showToast('⚠ Dữ liệu đang thay đổi liên tục, vui lòng thử lại'); return; }
 
   const { error: cntErr } = await sb.from('outfits').update({
     use_count: (o.use_count||0) + 1,
@@ -723,7 +761,8 @@ async function markOutfitWorn(id) {
   if (cntErr) console.error('Không cập nhật được số lần mặc của mix:', cntErr.message);
 
   closeModal('modal-detail');
-  showToast('✓ Đã ghi lại lượt mặc "' + o.name + '"!');
+  const skipped = allIds.length - itemIds.length;
+  showToast('✓ Đã ghi lại lượt mặc "' + o.name + '"!' + (skipped ? ` (bỏ qua ${skipped} món không còn trong tủ)` : ''));
   await loadOutfits();
   renderOutfitList();
 }

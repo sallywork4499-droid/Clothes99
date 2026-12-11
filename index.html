@@ -319,6 +319,25 @@
     .expiry-soon{color:var(--warning);}
     .expiry-expired{color:var(--danger);}
 
+    img[data-sb-path]:not([src]){visibility:hidden;}
+    /* ── ARCHIVE ── */
+    .badge-archive{background:#F3F4F6;color:var(--text);}
+    .archive-box{background:var(--bg);border-radius:var(--r);padding:12px 14px;margin:14px 16px 0;}
+    .item-card.archived .item-thumb{filter:grayscale(0.6);opacity:0.8;}
+
+    /* ── LOG USAGE: chọn theo phân loại ── */
+    .log-cats{display:flex;gap:6px;overflow-x:auto;padding:2px 0 10px;scrollbar-width:none;-webkit-overflow-scrolling:touch;}
+    .log-cats::-webkit-scrollbar{display:none;}
+    .log-cats .chip{flex-shrink:0;}
+    .log-row{display:flex;align-items:center;gap:10px;padding:8px 10px;background:var(--bg);
+      border-radius:var(--r-sm);cursor:pointer;}
+    .log-row.checked{background:var(--primary-light);}
+    .log-thumb{width:36px;height:36px;border-radius:6px;background:var(--surface);display:flex;
+      align-items:center;justify-content:center;font-size:18px;flex-shrink:0;overflow:hidden;}
+    .log-thumb img{width:100%;height:100%;object-fit:cover;}
+    .log-footer{position:sticky;bottom:0;background:var(--surface);padding:10px 0 12px;margin-top:8px;
+      border-top:1px solid var(--border);}
+
     @media(min-width:480px){
       .page-content,.tab-bar,.filter-bar{max-width:480px;margin-left:auto;margin-right:auto;}
       .page-header{max-width:480px;margin:0 auto;left:0;right:0;}
@@ -474,6 +493,25 @@
   </div>
 </div>
 
+<div class="modal-overlay" id="modal-legacy">
+  <div class="modal-sheet">
+    <div class="modal-handle"></div>
+    <div class="modal-title">Dữ liệu cũ trên máy này</div>
+    <div class="modal-body" id="modal-legacy-body"></div>
+  </div>
+</div>
+
+<!-- Không tải được cloud và máy chưa có bản lưu: chặn lại thay vì mở tủ đồ rỗng -->
+<div id="sync-gate" style="display:none;min-height:100dvh;flex-direction:column;align-items:center;justify-content:center;padding:32px 24px;text-align:center;background:var(--bg)">
+  <div style="font-size:48px;margin-bottom:12px">☁️</div>
+  <h3 style="font-size:17px;margin-bottom:8px">Chưa tải được tủ đồ</h3>
+  <p style="font-size:14px;color:var(--text-muted);line-height:1.6;max-width:300px;margin-bottom:20px">
+    Không kết nối được tới máy chủ. Dữ liệu của bạn vẫn an toàn trên cloud. Kiểm tra mạng rồi thử lại.
+  </p>
+  <button class="btn btn-primary" style="min-width:180px;margin-bottom:10px" onclick="retryStart()">Thử lại</button>
+  <button class="btn btn-ghost" style="min-width:180px" onclick="sb.auth.signOut()">Đăng xuất</button>
+</div>
+
 <!-- TOAST -->
 <div id="toast"></div>
 
@@ -530,145 +568,118 @@ async function submitAuth() {
 }
 
 async function logoutUser() {
-  // Đẩy nốt thay đổi chưa kịp lưu lên cloud TRƯỚC khi đăng xuất
-  try { await flushPush(); } catch(e) {}
-  const stillDirty = isDirty();
-  try { await sb.auth.signOut(); } catch(e) { console.error(e); }
-  _startedFor = null; currentUser = null; _syncReady = false; _cloudUpdatedAt = null;
-  // Chỉ xoá dữ liệu cục bộ khi đã chắc chắn nằm an toàn trên cloud (tránh lộ data sang tài khoản khác)
-  if (!stillDirty) {
-    try { localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(OWNER_KEY); } catch(e) {}
-    DB = defaultDB();
+  // Đẩy nốt thay đổi còn chờ trước khi đăng xuất
+  const ok = await pushNow();
+  if (!ok && isDirty()) {
+    const go = confirm('Còn thay đổi chưa lưu được lên cloud (có thể do mất mạng).\n\n' +
+      'Thay đổi đó vẫn được giữ trên máy này và sẽ tự đẩy lên khi bạn đăng nhập lại trên máy này.\n\nVẫn đăng xuất?');
+    if (!go) return;
   }
+  await sb.auth.signOut();
 }
 
-// ═══════════════════════════════════════════
-//  ĐỒNG BỘ CLOUD AN TOÀN (chống mất dữ liệu)
-//  - dirty flag: có thay đổi trên máy chưa lên cloud → khi đăng nhập lại KHÔNG bị cloud cũ ghi đè
-//  - owner: dữ liệu cục bộ thuộc tài khoản nào → không bao giờ đẩy data tài khoản A sang B
-//  - optimistic lock theo updated_at: nếu cloud vừa bị trang khác (Mix đồ) ghi, gộp lại rồi mới lưu
-//  - chỉ đẩy lên cloud sau khi ĐÃ đọc cloud thành công
-// ═══════════════════════════════════════════
-const OWNER_KEY = 'clothes99_owner';
-const DIRTY_KEY = 'clothes99_dirty';
-let _startedFor = null, _starting = null;
-let _syncReady = false, _cloudUpdatedAt = null, _localVer = 0;
-let _pushTimer = null, _pushing = false, _pushQueued = false, _retryTimer = null, _syncing = false;
+// Khởi động app cho một tài khoản: đọc cloud làm gốc, gộp với thay đổi chưa
+// kịp đẩy lên (nếu có) rồi mới hiện giao diện.
+async function startApp(user) {
+  // onAuthStateChange gọi lại mỗi lần token tự làm mới (khoảng 1 giờ/lần).
+  // Chạy lại startApp lúc đó sẽ thay DB giữa chừng và đá người dùng về Tổng quan.
+  if (_startedFor === user.id) return;
+  _startedFor = user.id;
+  currentUser = user;
+  _cloudReady = false;
+  _rowExists = false;
+  _cloudUpdatedAt = null;
+  _dirtyMem = false;
 
-function isDirty() { try { return localStorage.getItem(DIRTY_KEY) === '1'; } catch(e) { return false; } }
-function setDirty(v) { try { v ? localStorage.setItem(DIRTY_KEY, '1') : localStorage.removeItem(DIRTY_KEY); } catch(e) {} }
-function dbSize(d) { return d ? (d.items||[]).length + (d.usageLogs||[]).length + (d.declutterActions||[]).length : 0; }
-function ensureDefaults() {
-  if (!DB.items) DB.items = [];
-  if (!DB.usageLogs) DB.usageLogs = [];
-  if (!DB.declutterActions) DB.declutterActions = [];
-  if (!DB.itemCounters) DB.itemCounters = {CLOTHING:0,FOOTWEAR:0,COSMETIC:0,BAG:0};
-  if (!DB.settings) DB.settings = {monthlyBudget:0};
-}
-// Giữ dữ liệu trên máy (local thắng) nhưng thêm các lượt dùng chỉ có trên cloud (vd. ghi từ trang Mix đồ)
-function reconcile(localDb, cloudDb) {
-  const out = localDb;
-  if (!out.usageLogs) out.usageLogs = [];
-  const have = new Set(out.usageLogs.map(l => l.id));
-  const itemIds = new Set((out.items || []).map(i => i.id));
-  ((cloudDb && cloudDb.usageLogs) || []).forEach(l => {
-    if (have.has(l.id)) return;
-    const ids = (l.itemIds || []).filter(x => itemIds.has(x));
-    if (ids.length) out.usageLogs.push({ ...l, itemIds: ids });
-  });
-  return out;
-}
-
-// Trả về true nếu đọc cloud thành công và đã quyết định xong DB nào được dùng
-async function syncFromCloud() {
-  if (_syncing) return false;
-  _syncing = true;
-  try {
-    const { data, error } = await sb.from('app_data')
-      .select('data, updated_at').eq('user_id', currentUser.id).maybeSingle();
-    if (error) {
-      console.error('Không đọc được dữ liệu từ cloud:', error.message);
-      showToast('⚠ Không tải được dữ liệu cloud, đang dùng dữ liệu trên máy này');
-      return false;          // _syncReady vẫn false → KHÔNG đẩy gì lên cloud
-    }
-
-    let owner = null;
-    try { owner = localStorage.getItem(OWNER_KEY); } catch(e) {}
-    let localDb = DB, dirty = isDirty();
-
-    // Dữ liệu cục bộ thuộc tài khoản khác → bỏ, không đụng tới cloud của tài khoản này
-    if (owner && owner !== currentUser.id) {
-      localDb = defaultDB(); dirty = false; setDirty(false);
-    }
-
-    const cloudDb = (data && data.data && Object.keys(data.data).length) ? data.data : null;
-    _cloudUpdatedAt = data ? (data.updated_at || null) : null;
-
-    let useLocal = false;
-    if (!cloudDb) {
-      useLocal = true;                         // chưa có gì trên cloud → seed bằng data cục bộ
-      if (dbSize(localDb) > 0 || localDb.onboardingDone) dirty = true;
-    } else if (dirty) {
-      useLocal = true;                         // có thay đổi chưa lên cloud → giữ bản trên máy
-    } else if (!owner && dbSize(localDb) > dbSize(cloudDb)) {
-      useLocal = true; dirty = true;           // lần đầu chạy bản mới: bản máy đầy đủ hơn cloud (cloud từng lưu hỏng)
-    }
-
-    if (useLocal) {
-      DB = cloudDb ? reconcile(localDb, cloudDb) : localDb;
-      ensureDefaults();
-      persistLocal();
-      if (dirty) { setDirty(true); }
-    } else {
-      DB = cloudDb;
-      ensureDefaults();
-      persistLocal();
-      setDirty(false);
-    }
-    try { localStorage.setItem(OWNER_KEY, currentUser.id); } catch(e) {}
-    _syncReady = true;
-    if (isDirty()) pushToCloud(true);
-    return true;
-  } finally {
-    _syncing = false;
+  await openLocalStore();
+  await moveLegacyStorage();
+  if (_idb) {
+    try { if (await idbGet('dirty:' + user.id)) _dirtyMem = true; } catch(e){}
   }
-}
+  let local = await loadLocal();
+  const legacy = await takeLegacyFor(user.id);
+  if (_startedFor !== user.id) return;
 
-// Kéo dữ liệu từ cloud về (nếu có), gộp vào DB cục bộ rồi khởi động app
-async function startApp() {
-  if (_starting) return _starting;
-  _starting = (async () => {
-    const { data: { user } } = await sb.auth.getUser();
-    if (!user) return;
-    if (_startedFor === user.id) return;       // đã khởi động rồi (TOKEN_REFRESHED, đổi tab...) → bỏ qua
-    currentUser = user;
-    _syncReady = false;
-    await syncFromCloud();
-    _startedFor = user.id;
-    document.getElementById('auth-gate').style.display = 'none';
-    init();
-  })();
-  try { await _starting; } finally { _starting = null; }
-}
+  // Bản trước còn thay đổi chưa lên cloud của chính tài khoản này: gộp vào, không hỏi.
+  // Gộp theo từng món nên bản cũ trên máy không đè được dữ liệu mới hơn trên cloud.
+  if (legacy.merge) {
+    local = local ? mergeDB(local, legacy.merge) : legacy.merge;
+    setDirty(true);
+  }
+  DB = normalizeDB(local || emptyDB());
 
-// Nếu lần đọc cloud trước đó lỗi, thử lại khi có mạng / quay lại app
-async function retrySync() {
-  if (!currentUser || _syncReady || _syncing) return;
-  const ok = await syncFromCloud();
-  if (ok) { showToast('✓ Đã đồng bộ lại với cloud'); init(); }
+  const ok = await reconcileWithCloud();
+  if (_startedFor !== user.id) return; // đã đăng xuất trong lúc chờ
+
+  if (!ok && !local) {
+    // Không đọc được cloud mà máy này cũng chưa có bản lưu của tài khoản:
+    // KHÔNG được mở app với tủ đồ rỗng, vì app sẽ tạo dữ liệu mẫu rồi gộp lẫn
+    // vào dữ liệu thật khi có mạng trở lại.
+    showSyncGate();
+    return;
+  }
+  if (!ok) showToast('⚠ Không tải được dữ liệu cloud, đang dùng bản lưu trên máy. App sẽ tự đồng bộ khi có mạng.', 4000);
+
+  document.getElementById('sync-gate').style.display = 'none';
+  document.getElementById('auth-gate').style.display = 'none';
+  saveLocal(); // bản trên máy của tài khoản này (IndexedDB)
+  init();
+  if (ok && isDirty()) pushNow(); // còn thay đổi chưa lên cloud từ lần mở trước
+  if (ok && legacy.ask) checkLegacyData(legacy.ask, legacy.done);
+  if (ok) setTimeout(migrateImages, 3000); // chuyển ảnh cũ lên kho ảnh, chạy nền
 }
 
 function showAuthGate() {
   document.getElementById('app').style.display = 'none';
   document.getElementById('bottom-nav').style.display = 'none';
   document.getElementById('page-onboarding').style.display = 'none';
+  document.getElementById('sync-gate').style.display = 'none';
   document.getElementById('auth-gate').style.display = 'flex';
+}
+
+function showSyncGate() {
+  document.getElementById('app').style.display = 'none';
+  document.getElementById('bottom-nav').style.display = 'none';
+  document.getElementById('page-onboarding').style.display = 'none';
+  document.getElementById('auth-gate').style.display = 'none';
+  document.getElementById('sync-gate').style.display = 'flex';
+}
+
+function retryStart() {
+  const user = currentUser;
+  if (!user) return;
+  _startedFor = null;
+  startApp(user);
+}
+
+function handleSignedOut() {
+  clearTimeout(_pushTimer);
+  _pushTimer = null;
+  _startedFor = null;
+  currentUser = null;
+  _cloudReady = false;
+  _rowExists = false;
+  _cloudUpdatedAt = null;
+  _dirtyMem = false;
+  _signed.clear();      // link ảnh của tài khoản cũ
+  _signFailed.clear();
+  _imageStorageOff = false;
+  DB = emptyDB(); // không để dữ liệu tài khoản cũ nằm lại trong bộ nhớ
+  showAuthGate();
 }
 
 // Xuất dữ liệu cũ (localStorage) ra file .json để backup - dùng được ngay
 // trên điện thoại (không cần mở console/dev tools).
-function exportBackup() {
-  const raw = localStorage.getItem('clothes99_v1');
+async function exportBackup() {
+  // Dữ liệu cũ có thể còn ở localStorage, hoặc đã được chuyển sang IndexedDB
+  let raw = null;
+  try { raw = localStorage.getItem('clothes99_v1'); } catch(e){}
+  if (!raw) {
+    await openLocalStore();
+    if (_idb) {
+      try { const rec = await idbGet('legacy'); if (rec && rec.data) raw = JSON.stringify(rec.data); } catch(e){}
+    }
+  }
   if (!raw) { alert('Không tìm thấy dữ liệu cũ trên trình duyệt này.'); return; }
   const blob = new Blob([raw], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -683,8 +694,19 @@ function exportBackup() {
 
 // Xuất TOÀN BỘ dữ liệu đang hiển thị (kể cả khi vừa đồng bộ từ cloud về, chưa chắc
 // đã kịp ghi vào localStorage) — dùng trong app, sau khi đã đăng nhập.
-function exportCurrentBackup() {
-  const blob = new Blob([JSON.stringify(DB)], { type: 'application/json' });
+async function exportCurrentBackup() {
+  // Ảnh đã lên kho được tải về và gói vào file, để file backup tự đủ, khôi phục được ở bất cứ đâu
+  let payload = DB;
+  let missingImgs = 0;
+  const hasStored = DB.items.some(i => Array.isArray(i.imageUrls) && String(i.imageUrls[0] || '').startsWith(IMG_PREFIX));
+  if (hasStored) {
+    showToast('Đang gói ảnh vào file backup…', 10000);
+    const { data, missing } = await withEmbeddedImages(DB);
+    payload = data;
+    if (missing) { showToast(`⚠ ${missing} ảnh chưa tải về được (mất mạng?). File vẫn có đủ dữ liệu khác.`, 5000); }
+    missingImgs = missing;
+  }
+  const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -693,7 +715,7 @@ function exportCurrentBackup() {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
-  showToast('✓ Đã tải file backup!');
+  if (!missingImgs) showToast('✓ Đã tải file backup!');
 }
 
 // Khôi phục lại giao diện mặc định của modal Backup (nút Xuất/Nhập), phòng khi
@@ -761,11 +783,17 @@ function applyImport(mode) {
     );
     if (!ok) return;
 
-    DB = parsed;
-    if (!DB.itemCounters) DB.itemCounters = {CLOTHING:0,FOOTWEAR:0,COSMETIC:0,BAG:0};
-    if (!DB.settings) DB.settings = {monthlyBudget:0};
-    if (!DB.usageLogs) DB.usageLogs = [];
-    if (!DB.declutterActions) DB.declutterActions = [];
+    // Ghi nhận các món bị thay là đã xoá, để lúc gộp với cloud chúng không quay lại
+    const incoming = new Set(parsed.items.map(i => i.id));
+    const now = new Date().toISOString();
+    const tomb = new Map();
+    [...(DB.deletedItems || []), ...(parsed.deletedItems || [])]
+      .filter(t => !incoming.has(t.id))
+      .forEach(t => tomb.set(t.id, t));
+    DB.items.filter(i => !incoming.has(i.id)).forEach(i => tomb.set(i.id, { id: i.id, at: now }));
+
+    DB = normalizeDB(parsed);
+    DB.deletedItems = [...tomb.values()];
     DB.onboardingDone = true;
   } else {
     const ok = confirm(`Bổ sung ${parsed.items.length} món từ file vào tủ đồ hiện tại (đang có ${DB.items.length} món)?`);
@@ -795,112 +823,427 @@ function applyImport(mode) {
   navigate('dashboard');
 }
 
-// Đẩy DB lên cloud (debounce ngắn). Chỉ chạy khi đã đọc cloud thành công (_syncReady).
-function pushToCloud(immediate) {
-  if (!currentUser || !_syncReady) return;
-  clearTimeout(_pushTimer);
-  _pushTimer = setTimeout(doPush, immediate ? 0 : 400);
+// ═══════════════════════════════════════════
+//  ĐỒNG BỘ CLOUD
+//  Nguyên tắc: không bao giờ ghi đè lên bản cloud mới hơn bản mình đã đọc.
+//  Cloud đổi từ nơi khác (máy khác, tab khác, trang Mix) thì đọc lại, gộp
+//  rồi mới ghi. Mọi thay đổi được giữ trên máy cho tới khi cloud nhận xong.
+// ═══════════════════════════════════════════
+
+let _startedFor = null;     // id tài khoản đã khởi động app
+let _cloudReady = false;    // đã đọc được cloud trong phiên này chưa
+let _rowExists = false;     // tài khoản đã có dòng app_data chưa
+let _cloudUpdatedAt = null; // updated_at của bản cloud mình đang giữ
+let _localVersion = 0;      // tăng mỗi lần saveDB, để biết có thay đổi mới trong lúc đang đẩy
+let _pushTimer = null;
+let _pushing = null;
+
+// Bản lưu trên máy nằm trong IndexedDB: chứa được hàng trăm MB, nên dữ liệu có ảnh
+// lớn dần cũng không làm "bộ nhớ máy đầy" như localStorage (vài MB). localStorage chỉ
+// còn giữ cờ nhỏ. Trình duyệt không có IndexedDB thì lùi về localStorage.
+const LEGACY_KEY = 'clothes99_v1';          // khoá của các bản trước (dùng chung mọi tài khoản)
+const LEGACY_OWNER_KEY = 'clothes99_owner'; // bản 24/10 ghi tài khoản sở hữu khoá trên
+const LEGACY_DIRTY_KEY = 'clothes99_dirty'; // bản 24/10 đánh dấu còn thay đổi chưa lên cloud
+const localKey = () => 'clothes99_v1:' + currentUser.id;
+const dirtyKey = () => 'clothes99_dirty:' + currentUser.id;
+
+let _idb = null;
+let _idbOpen = null;
+function openLocalStore() {
+  if (_idbOpen) return _idbOpen;
+  _idbOpen = new Promise(resolve => {
+    // Safari đôi khi treo lệnh mở IndexedDB. Quá 3 giây thì dùng localStorage,
+    // để app không đứng mãi ở màn hình chờ.
+    let settled = false;
+    const finish = db => {
+      if (settled) { if (db) { try { db.close(); } catch(e){} } return; }
+      settled = true;
+      _idb = db;
+      resolve(db);
+    };
+    setTimeout(() => finish(null), 3000);
+    try {
+      const req = indexedDB.open('clothes99', 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('kv');
+      req.onsuccess = () => finish(req.result);
+      req.onerror = () => finish(null);
+      req.onblocked = () => finish(null);
+    } catch(e) { finish(null); }
+  });
+  return _idbOpen;
 }
 
-async function doPush() {
-  if (!currentUser || !_syncReady) return;
-  if (_pushing) { _pushQueued = true; return; }
-  _pushing = true;
-  let ok = false;
-  try {
-    for (let attempt = 0; attempt < 3 && !ok; attempt++) {
-      const ver = _localVer;
-      const now = new Date().toISOString();
-      if (_cloudUpdatedAt) {
-        // Chỉ ghi nếu cloud chưa bị ai khác (vd. trang Mix đồ) thay đổi kể từ lần đọc cuối
-        const res = await sb.from('app_data')
-          .update({ data: DB, updated_at: now })
-          .eq('user_id', currentUser.id).eq('updated_at', _cloudUpdatedAt)
-          .select('updated_at');
-        if (res.error) throw res.error;
-        if (!res.data || !res.data.length) {
-          const r = await sb.from('app_data').select('data, updated_at').eq('user_id', currentUser.id).maybeSingle();
-          if (r.error) throw r.error;
-          if (r.data) { DB = reconcile(DB, r.data.data || {}); _cloudUpdatedAt = r.data.updated_at || null; }
-          else { _cloudUpdatedAt = null; }
-          _localVer++; persistLocal();
-          continue;                              // thử lại với bản đã gộp
-        }
-        _cloudUpdatedAt = res.data[0].updated_at;
-      } else {
-        const res = await sb.from('app_data')
-          .upsert({ user_id: currentUser.id, data: DB, updated_at: now })
-          .select('updated_at');
-        if (res.error) throw res.error;
-        _cloudUpdatedAt = (res.data && res.data[0]) ? res.data[0].updated_at : null;
-      }
-      if (ver === _localVer) setDirty(false);   // không có thay đổi mới trong lúc đang lưu
-      ok = true;
-    }
-    if (!ok) throw new Error('Dữ liệu cloud liên tục thay đổi, sẽ thử lại');
-  } catch (e) {
-    console.error('Lỗi khi lưu dữ liệu lên cloud:', e && e.message);
-    showToast('⚠ Lưu cloud thất bại, sẽ tự thử lại: ' + (e && e.message ? e.message : ''));
-    clearTimeout(_retryTimer);
-    _retryTimer = setTimeout(() => { if (isDirty()) pushToCloud(true); }, 8000);
-  } finally {
-    _pushing = false;
-    if (_pushQueued) { _pushQueued = false; pushToCloud(); }
+// put() sao chép dữ liệu ngay lúc gọi, nên DB có đổi tiếp sau đó cũng không ảnh hưởng bản đang ghi
+function idbReq(mode, fn) {
+  return new Promise((resolve, reject) => {
+    if (!_idb) return reject(new Error('IndexedDB không dùng được'));
+    let tx, r;
+    try { tx = _idb.transaction('kv', mode); r = fn(tx.objectStore('kv')); }
+    catch(e) { return reject(e); }
+    tx.oncomplete = () => resolve(r && r.result);
+    tx.onerror = tx.onabort = () => reject(tx.error || new Error('IndexedDB lỗi'));
+  });
+}
+const idbGet = k => idbReq('readonly', s => s.get(k));
+const idbSet = (k, v) => idbReq('readwrite', s => s.put(v, k));
+
+function emptyDB() {
+  return { items:[], usageLogs:[], declutterActions:[], onboardingDone:false, itemCounters:{CLOTHING:0,FOOTWEAR:0,COSMETIC:0,BAG:0}, settings:{monthlyBudget:0} };
+}
+
+// Bổ sung những phần còn thiếu, không bỏ trường nào đang có
+function normalizeDB(d) {
+  const db = d && typeof d === 'object' ? d : emptyDB();
+  if (!Array.isArray(db.items)) db.items = [];
+  if (!Array.isArray(db.usageLogs)) db.usageLogs = [];
+  if (!Array.isArray(db.declutterActions)) db.declutterActions = [];
+  if (!db.itemCounters) db.itemCounters = {CLOTHING:0,FOOTWEAR:0,COSMETIC:0,BAG:0};
+  if (!db.settings) db.settings = {monthlyBudget:0};
+  if (Array.isArray(db.deletedItems) && db.deletedItems.length) {
+    const gone = new Set(db.deletedItems.map(t => t.id));
+    db.items = db.items.filter(i => !gone.has(i.id));
   }
+  return db;
 }
 
-// Đẩy ngay lập tức (khi ẩn app / đăng xuất), chờ tối đa ~4s cho lần đẩy đang chạy
-async function flushPush() {
-  if (!currentUser || !_syncReady || !isDirty()) return;
+async function loadLocal() {
+  if (_idb) {
+    try {
+      const d = await idbGet('db:' + currentUser.id);
+      if (d) return d;
+    } catch(e) { console.error('Không đọc được bản trên máy:', e); }
+  }
+  try {
+    const raw = localStorage.getItem(localKey());
+    if (raw) return JSON.parse(raw);
+  } catch(e){}
+  return null;
+}
+
+let _localWarned = false;
+function saveLocal() {
+  if (!currentUser) return;
+  const uid = currentUser.id;
+  const fallback = () => {
+    try { localStorage.setItem('clothes99_v1:' + uid, JSON.stringify(DB)); }
+    catch(e) {
+      console.error('Không lưu được bản trên máy:', e);
+      if (!_localWarned) { _localWarned = true; showToast('⚠ Máy không còn chỗ lưu tạm. Đừng tắt app cho tới khi lưu xong lên cloud.', 4000); }
+    }
+  };
+  if (!_idb) return fallback();
+  idbSet('db:' + uid, DB).catch(e => { console.error('IndexedDB lỗi, chuyển sang localStorage:', e); fallback(); });
+}
+
+// Cờ "còn thay đổi chưa lên cloud": giữ trong bộ nhớ, localStorage và IndexedDB,
+// để một nơi ghi lỗi (vd. bộ nhớ đầy) cũng không làm mất cờ.
+let _dirtyMem = false;
+function isDirty() {
+  if (!currentUser) return false;
+  if (_dirtyMem) return true;
+  try { return localStorage.getItem(dirtyKey()) === '1'; } catch(e) { return false; }
+}
+
+function setDirty(v) {
+  if (!currentUser) return;
+  _dirtyMem = !!v;
+  try {
+    if (v) localStorage.setItem(dirtyKey(), '1');
+    else localStorage.removeItem(dirtyKey());
+  } catch(e){}
+  if (_idb) idbSet('dirty:' + currentUser.id, !!v).catch(() => {});
+}
+
+/**
+ * Chuyển dữ liệu của các bản trước khỏi localStorage sang IndexedDB, để giải phóng
+ * chỗ và không còn bị "bộ nhớ đầy". Chỉ xoá khỏi localStorage sau khi đã chép xong.
+ */
+async function moveLegacyStorage() {
+  if (!_idb) return;
+  let raw = null, owner = null, dirty = false;
+  try {
+    raw = localStorage.getItem(LEGACY_KEY);
+    owner = localStorage.getItem(LEGACY_OWNER_KEY);
+    dirty = localStorage.getItem(LEGACY_DIRTY_KEY) === '1';
+  } catch(e) { return; }
+  if (!raw) return;
+  let data = null;
+  try { data = JSON.parse(raw); } catch(e) {}
+  try {
+    await idbSet('legacy', { data, owner: owner || null, dirty, movedAt: new Date().toISOString(), handledFor: [] });
+  } catch(e) { console.error('Chưa chuyển được dữ liệu cũ:', e); return; }
+  try {
+    localStorage.removeItem(LEGACY_KEY);
+    localStorage.removeItem(LEGACY_OWNER_KEY);
+    localStorage.removeItem(LEGACY_DIRTY_KEY);
+  } catch(e){}
+}
+
+/**
+ * Dữ liệu từ bản trước, với tài khoản đang đăng nhập:
+ * - Của chính tài khoản này và còn thay đổi chưa lên cloud: trả về để gộp tự động.
+ * - Của tài khoản khác: bỏ qua, không bao giờ đưa sang.
+ * - Không rõ của ai (bản trước 24/10): trả về để hỏi người dùng.
+ */
+async function takeLegacyFor(uid) {
+  let rec = null;
+  try {
+    if (_idb) rec = await idbGet('legacy');
+    if (!rec) {
+      const raw = localStorage.getItem(LEGACY_KEY); // máy không có IndexedDB
+      if (raw) rec = { data: JSON.parse(raw), owner: localStorage.getItem(LEGACY_OWNER_KEY),
+        dirty: localStorage.getItem(LEGACY_DIRTY_KEY) === '1', handledFor: [] };
+    }
+  } catch(e) { return {}; }
+  if (!rec || !rec.data || !Array.isArray(rec.data.items) || (rec.handledFor || []).includes(uid)) return {};
+  const done = async () => {
+    rec.handledFor = [...(rec.handledFor || []), uid];
+    if (_idb) { try { await idbSet('legacy', rec); } catch(e){} }
+  };
+  if (rec.owner && rec.owner !== uid) { await done(); return {}; }
+  if (rec.owner === uid) { await done(); return rec.dirty ? { merge: rec.data } : {}; }
+  return { ask: rec.data, done };
+}
+
+function saveDB() {
+  _localVersion++;
+  if (!currentUser) return;
+  saveLocal();
+  setDirty(true); // đánh dấu trước khi đẩy: đóng app giữa chừng thì lần mở sau đẩy tiếp
   clearTimeout(_pushTimer);
-  for (let i = 0; i < 40 && _pushing; i++) await new Promise(r => setTimeout(r, 100));
-  await doPush();
+  _pushTimer = setTimeout(pushNow, 800);
+}
+
+/**
+ * Gộp hai bản dữ liệu. Không làm mất lượt dùng hay món đồ của bên nào:
+ * - Món đồ: có ở cả hai thì lấy bản sửa sau cùng; món đã xoá (deletedItems) thì bỏ.
+ * - Lượt dùng, lịch sử dọn đồ: gộp theo id.
+ */
+function mergeDB(cloud, mine) {
+  cloud = normalizeDB(cloud);
+  mine = normalizeDB(mine);
+  const out = { ...mine, ...cloud };
+
+  const tomb = new Map();
+  [...(cloud.deletedItems || []), ...(mine.deletedItems || [])].forEach(t => tomb.set(t.id, t));
+  if (tomb.size) out.deletedItems = [...tomb.values()];
+
+  const ts = it => it.updatedAt || it.createdAt || '';
+  const items = new Map();
+  cloud.items.forEach(i => items.set(i.id, i));
+  mine.items.forEach(i => {
+    const c = items.get(i.id);
+    if (!c || ts(i) > ts(c)) items.set(i.id, i);
+  });
+  out.items = [...items.values()].filter(i => !tomb.has(i.id));
+
+  const byId = (a, b) => {
+    const m = new Map();
+    a.forEach(x => m.set(x.id, x));
+    b.forEach(x => { if (!m.has(x.id)) m.set(x.id, x); });
+    return [...m.values()];
+  };
+  out.usageLogs = byId(cloud.usageLogs, mine.usageLogs).map(l =>
+    tomb.size ? { ...l, itemIds: (l.itemIds || []).filter(id => !tomb.has(id)) } : l);
+  out.declutterActions = byId(cloud.declutterActions, mine.declutterActions);
+
+  const sTs = s => (s && s.updatedAt) || '';
+  out.settings = sTs(mine.settings) > sTs(cloud.settings) ? mine.settings : cloud.settings;
+
+  out.itemCounters = { ...cloud.itemCounters };
+  Object.keys(mine.itemCounters || {}).forEach(k => {
+    out.itemCounters[k] = Math.max(out.itemCounters[k] || 0, mine.itemCounters[k] || 0);
+  });
+  out.onboardingDone = !!(cloud.onboardingDone || mine.onboardingDone);
+  return out;
+}
+
+// Đọc bản cloud mới nhất. Máy đang có thay đổi chưa đẩy thì gộp, không thì lấy bản cloud.
+async function reconcileWithCloud() {
+  if (!currentUser) return false;
+  const uid = currentUser.id;
+  const { data, error } = await sb.from('app_data').select('data, updated_at').eq('user_id', uid).maybeSingle();
+  if (!currentUser || currentUser.id !== uid) return false;
+  if (error) {
+    console.error('Không đọc được dữ liệu từ cloud:', error.message);
+    _cloudReady = false;
+    return false;
+  }
+  _cloudReady = true;
+  if (!data) {
+    // Chưa có dòng nào: tài khoản mới. Lần lưu tới sẽ tạo dòng.
+    _rowExists = false;
+    _cloudUpdatedAt = null;
+    if (DB.items.length) setDirty(true);
+    return true;
+  }
+  _rowExists = true;
+  _cloudUpdatedAt = data.updated_at;
+  const hasCloudData = data.data && Object.keys(data.data).length;
+  if (!hasCloudData) {
+    if (DB.items.length) setDirty(true);
+    return true;
+  }
+  DB = isDirty() ? mergeDB(data.data, DB) : normalizeDB(data.data);
+  saveLocal();
+  return true;
+}
+
+// Đẩy ngay những thay đổi chưa lên cloud. Trả về true khi cloud đã nhận đủ.
+async function pushNow() {
+  clearTimeout(_pushTimer);
+  _pushTimer = null;
+  while (_pushing) await _pushing;
+  if (!currentUser || !isDirty()) return true;
+  _pushing = pushWithMerge().finally(() => { _pushing = null; });
+  return _pushing;
+}
+
+async function pushWithMerge() {
+  const uid = currentUser.id;
+  if (!_cloudReady && !(await reconcileWithCloud())) return false;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (!currentUser || currentUser.id !== uid) return false;
+    const version = _localVersion;
+    const now = new Date().toISOString();
+    let res;
+    if (!_rowExists) {
+      res = await sb.from('app_data').insert({ user_id: uid, data: DB, updated_at: now }).select('updated_at');
+      if (res.error && res.error.code === '23505') { // nơi khác vừa tạo dòng
+        if (!(await reconcileWithCloud())) return false;
+        refreshView();
+        continue;
+      }
+    } else {
+      // Chỉ ghi khi cloud vẫn đúng là bản mình đã đọc
+      let q = sb.from('app_data').update({ data: DB, updated_at: now }).eq('user_id', uid);
+      q = _cloudUpdatedAt ? q.eq('updated_at', _cloudUpdatedAt) : q.is('updated_at', null);
+      res = await q.select('updated_at');
+    }
+
+    if (res.error) {
+      console.error('Lỗi khi lưu dữ liệu lên cloud:', res.error.message);
+      showToast('⚠ Chưa lưu được lên cloud, đã giữ trên máy. Sẽ thử lại sau.', 3500);
+      return false;
+    }
+    if (res.data && res.data.length) {
+      _rowExists = true;
+      _cloudUpdatedAt = res.data[0].updated_at;
+      if (version === _localVersion) setDirty(false);
+      return true;
+    }
+    // Không dòng nào khớp: cloud vừa được sửa ở nơi khác. Đọc lại, gộp, thử lại.
+    if (!(await reconcileWithCloud())) return false;
+    refreshView();
+  }
+  showToast('⚠ Dữ liệu đang được sửa liên tục ở nơi khác, đã giữ thay đổi trên máy.', 3500);
+  return false;
+}
+
+// Cloud đổi từ nơi khác (máy khác, trang Mix) thì tải về khi quay lại app
+let _lastCloudCheck = 0;
+async function checkCloudChanged() {
+  if (!currentUser || !_startedFor) return;
+  if (_pushing || _pushTimer) return; // lần đẩy sắp tới sẽ tự gộp
+  if (Date.now() - _lastCloudCheck < 5000) return;
+  _lastCloudCheck = Date.now();
+  if (isDirty()) { pushNow(); return; }
+  const { data, error } = await sb.from('app_data').select('updated_at').eq('user_id', currentUser.id).maybeSingle();
+  if (error || !data) return;
+  if (data.updated_at === _cloudUpdatedAt && _cloudReady) return;
+  if (await reconcileWithCloud()) refreshView();
+}
+
+// Vẽ lại trang đang xem theo dữ liệu mới, trừ khi người dùng đang nhập dở
+function refreshView() {
+  if (!_startedFor || document.getElementById('app').style.display === 'none') return;
+  if (currentPage === 'add' || document.querySelector('.modal-overlay.open')) return;
+  renderPage(currentPage, currentParams);
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') { flushPush(); }
-  else { retrySync(); if (isDirty()) pushToCloud(true); }
+  if (!_startedFor) return;
+  if (document.visibilityState === 'hidden') pushNow();
+  else checkCloudChanged();
 });
-window.addEventListener('pagehide', () => { flushPush(); });
-window.addEventListener('online', () => { retrySync(); if (isDirty()) pushToCloud(true); });
+window.addEventListener('pagehide', () => { if (_startedFor) pushNow(); });
+window.addEventListener('online', () => {
+  _imageStorageOff = false;
+  _signFailed.clear();
+  setTimeout(migrateImages, 2000);
+  if (!_startedFor) return;
+  _lastCloudCheck = 0;
+  checkCloudChanged();
+});
+
+/**
+ * Dữ liệu cũ nằm ở khoá dùng chung của máy (trước bản này). Có món hoặc lượt dùng
+ * chưa có trong tài khoản thì hỏi người dùng, không tự nhập: dữ liệu đó có thể là
+ * của tài khoản khác từng đăng nhập trên máy này.
+ */
+function checkLegacyData(legacy, onDone) {
+  const flag = 'clothes99_legacy_checked:' + currentUser.id;
+  try { if (localStorage.getItem(flag)) return; } catch(e){}
+  const markDone = () => {
+    try { localStorage.setItem(flag, '1'); } catch(e){}
+    if (onDone) onDone();
+  };
+  if (!legacy || !Array.isArray(legacy.items)) { markDone(); return; }
+
+  const gone = new Set((DB.deletedItems || []).map(t => t.id));
+  const haveItems = new Set(DB.items.map(i => i.id));
+  const haveLogs = new Set(DB.usageLogs.map(l => l.id));
+  const extraItems = legacy.items.filter(i => i && i.id && !haveItems.has(i.id) && !gone.has(i.id) && !DEMO_ITEM_IDS.has(i.id));
+  const extraLogs = (legacy.usageLogs || []).filter(l => l && l.id && !haveLogs.has(l.id) && !DEMO_LOG_IDS.has(l.id));
+  if (!extraItems.length && !extraLogs.length) { markDone(); return; }
+
+  _legacyExtra = { items: extraItems, logs: extraLogs, actions: legacy.declutterActions || [], onDone: markDone };
+  const names = extraItems.slice(0, 5).map(i => `<li>${escHtml(i.name || '(không tên)')}</li>`).join('');
+  document.getElementById('modal-legacy-body').innerHTML = `
+    <p style="font-size:14px;line-height:1.6;margin-bottom:10px">
+      Máy này còn dữ liệu cũ chưa có trong tài khoản đang đăng nhập:
+      <strong>${extraItems.length} món</strong> và <strong>${extraLogs.length} lượt dùng</strong>.
+    </p>
+    ${names ? `<ul style="font-size:13px;color:var(--text-muted);margin:0 0 10px 18px">${names}${extraItems.length > 5 ? '<li>…</li>' : ''}</ul>` : ''}
+    <p style="font-size:13px;color:var(--text-muted);line-height:1.6;margin-bottom:14px">
+      Có thể đây là thay đổi chưa kịp lưu lên cloud trước đây, hoặc dữ liệu của tài khoản khác
+      từng đăng nhập trên máy này. Chỉ nhập nếu đây là đồ của bạn.
+    </p>
+    <button class="btn btn-primary btn-full" style="margin-bottom:8px" onclick="resolveLegacy(true)">Nhập vào tài khoản này</button>
+    <button class="btn btn-ghost btn-full" onclick="resolveLegacy(false)">Không, bỏ qua</button>`;
+  openModal('modal-legacy');
+}
+
+let _legacyExtra = null;
+function resolveLegacy(accept) {
+  if (accept && _legacyExtra) {
+    const ids = new Set(_legacyExtra.items.map(i => i.id));
+    DB.items.push(..._legacyExtra.items);
+    DB.usageLogs.push(..._legacyExtra.logs);
+    const haveActs = new Set(DB.declutterActions.map(a => a.id));
+    _legacyExtra.actions
+      .filter(a => a && ids.has(a.itemId) && !haveActs.has(a.id))
+      .forEach(a => DB.declutterActions.push(a));
+    _legacyExtra.items.forEach(i => {
+      const m = /^([A-Z])(\d+)$/.exec(i.itemCode || '');
+      if (m && i.category) DB.itemCounters[i.category] = Math.max(DB.itemCounters[i.category] || 0, +m[2]);
+    });
+    saveDB();
+    showToast('✓ Đã nhập dữ liệu cũ vào tài khoản');
+    renderPage(currentPage, currentParams);
+  }
+  const onDone = _legacyExtra && _legacyExtra.onDone;
+  _legacyExtra = null;
+  if (onDone) onDone();
+  closeModal('modal-legacy');
+}
 
 // ═══════════════════════════════════════════
 //  DATA LAYER
 // ═══════════════════════════════════════════
 
-const STORAGE_KEY = 'clothes99_v1';
-
-function defaultDB() {
-  return { items:[], usageLogs:[], declutterActions:[], onboardingDone:false, itemCounters:{CLOTHING:0,FOOTWEAR:0,COSMETIC:0,BAG:0}, settings:{monthlyBudget:0} };
-}
-
-function loadDB() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw);
-  } catch(e){}
-  return defaultDB();
-}
-
-let _lsWarned = false;
-function persistLocal() {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(DB)); }
-  catch(e) {
-    if (!_lsWarned) { _lsWarned = true; showToast('⚠ Bộ nhớ máy đầy, dữ liệu vẫn được lưu lên cloud'); }
-  }
-}
-
-function saveDB() {
-  DB._updatedAt = new Date().toISOString();
-  _localVer++;
-  persistLocal();
-  setDirty(true);          // có thay đổi chưa chắc đã lên cloud
-  pushToCloud();
-}
-
-let DB = loadDB();
-if (!DB.itemCounters) DB.itemCounters = {CLOTHING:0,FOOTWEAR:0,COSMETIC:0,BAG:0};
-if (!DB.settings) DB.settings = {monthlyBudget:0};
+let DB = emptyDB();
 
 let _pendingImage = null;
 
@@ -925,6 +1268,38 @@ function handleImageUpload(e) {
     img.src = ev.target.result;
   };
   reader.readAsDataURL(file);
+}
+
+// Id cố định của dữ liệu mẫu. Id thật do genId() tạo không bao giờ trùng dạng này.
+const DEMO_ITEM_IDS = new Set(['demo1','demo2','demo3','demo4','demo5','demo6','demo7','demo8','demo9','demo10']);
+const DEMO_LOG_IDS = new Set(['ul1','ul2','ul3','ul4','ul5','ul6','ul7','ul8','ul9','ul10']);
+
+// Món mẫu người dùng chưa từng sửa. Món mẫu đã sửa có thể đã thành đồ thật, nên giữ lại.
+function getUntouchedDemoItems() {
+  return DB.items.filter(i => DEMO_ITEM_IDS.has(i.id) && !i.updatedAt);
+}
+
+function removeDemoData() {
+  const demo = getUntouchedDemoItems();
+  if (!demo.length) return;
+  const kept = DB.items.filter(i => DEMO_ITEM_IDS.has(i.id) && i.updatedAt).length;
+  const msg = `Xoá ${demo.length} món mẫu app tạo sẵn?\n\n` +
+    demo.map(i => '• ' + i.name).join('\n') +
+    (kept ? `\n\n${kept} món mẫu bạn đã sửa sẽ được giữ lại.` : '') +
+    '\n\nĐồ bạn tự thêm không bị ảnh hưởng.';
+  if (!confirm(msg)) return;
+
+  const ids = new Set(demo.map(i => i.id));
+  const now = new Date().toISOString();
+  DB.items = DB.items.filter(i => !ids.has(i.id));
+  // Bỏ món mẫu khỏi lượt dùng; lượt dùng mẫu không còn món nào thì bỏ luôn
+  DB.usageLogs = DB.usageLogs
+    .map(l => ({ ...l, itemIds: (l.itemIds || []).filter(id => !ids.has(id)) }))
+    .filter(l => !(DEMO_LOG_IDS.has(l.id) && l.itemIds.length === 0));
+  DB.deletedItems = [...(DB.deletedItems || []), ...demo.map(i => ({ id: i.id, at: now }))];
+  saveDB();
+  showToast('✓ Đã xoá dữ liệu mẫu');
+  renderPage(currentPage, currentParams);
 }
 
 // Seed demo data if empty
@@ -1064,6 +1439,8 @@ function saveItem(item) {
 function deleteItem(id) {
   DB.items = DB.items.filter(i => i.id !== id);
   DB.usageLogs = DB.usageLogs.map(l => ({...l, itemIds: l.itemIds.filter(x => x !== id)}));
+  // Ghi lại món đã xoá, để lúc gộp với bản ở máy khác nó không sống lại
+  DB.deletedItems = [...(DB.deletedItems || []), { id, at: new Date().toISOString() }];
   saveDB();
 }
 
@@ -1095,11 +1472,71 @@ function getDaysSinceLastUsed(itemId) {
   return Math.floor((Date.now() - new Date(last)) / 86400000);
 }
 
+// CPW. Món đã bán thì trừ tiền thu về khỏi giá mua (CPW thực);
+// thu về bằng hoặc hơn giá mua thì CPW = 0.
 function getCPW(item) {
   if (!item.price) return null;
   const count = getUsageCount(item.id);
-  if (count === 0) return item.price;
-  return Math.round(item.price / count);
+  const cost = getNetCost(item);
+  if (count === 0) return cost;
+  return Math.round(cost / count);
+}
+
+// CPW chỉ tính theo giá mua, không trừ tiền thanh lý
+function getGrossCPW(item) {
+  if (!item.price) return null;
+  const count = getUsageCount(item.id);
+  return count === 0 ? item.price : Math.round(item.price / count);
+}
+
+function getNetCost(item) {
+  const d = getDisposal(item);
+  const sale = d && d.action === 'SELL' ? (d.salePrice || 0) : 0;
+  return Math.max(0, (item.price || 0) - sale);
+}
+
+// ── Lưu trữ: đồ đã bán / cho / bỏ ──
+
+const DISPOSAL_LABELS = {
+  SELL: 'Bán lại', DONATE: 'Tặng/Cho', RECYCLE: 'Tái chế', DISCARD: 'Vứt bỏ', MEMORY_KEEP: 'Lưu ký ức',
+};
+const DISPOSAL_ICONS = { SELL:'💰', DONATE:'🤝', RECYCLE:'♻️', DISCARD:'🗑️', MEMORY_KEEP:'📸' };
+
+/**
+ * Thông tin xử lý của một món đã lưu trữ: { action, date, salePrice, notes }.
+ * Món xử lý từ bản cũ chưa có trường disposal thì đọc lại từ lịch sử dọn đồ,
+ * chỉ để hiển thị, không ghi đè gì.
+ */
+function getDisposal(item) {
+  if (!item || item.status !== 'DECLUTTERED') return null;
+  if (item.disposal && item.disposal.action) return item.disposal;
+  const acts = (DB.declutterActions || [])
+    .filter(a => a.itemId === item.id && DISPOSAL_LABELS[a.action])
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  if (acts.length) return { action: acts[0].action, date: acts[0].createdAt, salePrice: null, notes: acts[0].notes || '' };
+  return { action: null, date: item.updatedAt || null, salePrice: null, notes: '' };
+}
+
+function getArchivedItems() {
+  return DB.items.filter(i => i.status === 'DECLUTTERED');
+}
+
+function getSaleTotal(year, month) {
+  return getArchivedItems().reduce((s, i) => {
+    const d = getDisposal(i);
+    if (!d || d.action !== 'SELL' || !d.salePrice) return s;
+    if (year != null) {
+      const dt = new Date(d.date);
+      if (dt.getFullYear() !== year || dt.getMonth() !== month) return s;
+    }
+    return s + d.salePrice;
+  }, 0);
+}
+
+// "Giữ lại" thì thôi gợi ý dọn món đó trong một thời gian
+const KEEP_SNOOZE_DAYS = 90;
+function isKeepSnoozed(item) {
+  return item.keptUntil && new Date(item.keptUntil) > new Date();
 }
 
 function getCPWClass(cpw) {
@@ -1153,7 +1590,7 @@ function isSleeping(item) {
 // ── Declutter recommendations ──
 
 function getDeclutterRecommendations() {
-  const activeItems = getItems({}).filter(i => i.status === 'ACTIVE');
+  const activeItems = getItems({}).filter(i => i.status === 'ACTIVE' && !isKeepSnoozed(i));
   return activeItems.filter(item => {
     if (item.category === 'COSMETIC') {
       const exp = getExpiryStatus(item);
@@ -1279,6 +1716,7 @@ function editBudget() {
   const val = prompt('Nhập ngân sách tháng (VND):', cur);
   if (val === null) return;
   DB.settings.monthlyBudget = parseInt(val.replace(/[^0-9]/g,'')) || 0;
+  DB.settings.updatedAt = new Date().toISOString();
   saveDB();
   renderDashboard();
 }
@@ -1297,16 +1735,55 @@ function logUsage(itemIds, usedAt, notes) {
   showToast('✓ Đã ghi lại!');
 }
 
-function saveDeclutter(itemId, action, notes) {
+// Chuyển món vào Lưu trữ. Lịch sử dùng giữ nguyên, CPW vẫn tính tiếp.
+function saveDeclutter(itemId, action, notes, extra = {}) {
+  const now = new Date().toISOString();
   DB.declutterActions.push({
-    id: genId(), itemId, action, notes: notes||'', createdAt: new Date().toISOString()
+    id: genId(), itemId, action, notes: notes||'', createdAt: now
   });
   const item = getItem(itemId);
   if (item) {
-    item.status = 'DECLUTTERED';
-    saveItem(item);
+    saveItem({
+      id: itemId,
+      status: 'DECLUTTERED',
+      disposal: {
+        action,
+        date: extra.date || now,
+        salePrice: action === 'SELL' ? (extra.salePrice || null) : null,
+        notes: notes || '',
+      },
+    });
+  } else {
+    saveDB();
   }
-  saveDB();
+}
+
+// Sửa ngày, giá thanh lý, hình thức xử lý của món đã lưu trữ
+function updateDisposal(itemId, patch) {
+  const item = getItem(itemId);
+  if (!item || item.status !== 'DECLUTTERED') return;
+  const cur = getDisposal(item) || {};
+  const next = { ...cur, ...patch };
+  if (next.action !== 'SELL') next.salePrice = null;
+  saveItem({ id: itemId, disposal: next });
+}
+
+// Đưa món từ Lưu trữ về lại tủ đồ (lỡ bấm nhầm)
+function restoreItem(itemId) {
+  const item = getItem(itemId);
+  if (!item) return;
+  DB.declutterActions.push({
+    id: genId(), itemId, action: 'RESTORE', notes: '', createdAt: new Date().toISOString()
+  });
+  saveItem({ id: itemId, status: 'ACTIVE', disposal: null });
+}
+
+function keepItem(itemId) {
+  const until = new Date(Date.now() + KEEP_SNOOZE_DAYS * 86400000).toISOString();
+  DB.declutterActions.push({
+    id: genId(), itemId, action: 'KEEP', notes: '', createdAt: new Date().toISOString()
+  });
+  saveItem({ id: itemId, keptUntil: until });
 }
 
 function genItemCode(category) {
@@ -1326,6 +1803,7 @@ let currentParams = {};
 let invTab = 'ALL';
 let declutterTab = 'ALL';
 let invFilter = '';
+let archiveFilter = ''; // lọc trong tab Lưu trữ theo hình thức xử lý
 
 function navigate(page, params={}) {
   currentPage = page;
@@ -1341,9 +1819,10 @@ function navigate(page, params={}) {
 }
 
 // Bấm vào ô thống kê category trên Dashboard -> nhảy sang tab Tủ đồ đã lọc đúng category
-function goToCategory(cat) {
+function goToCategory(cat, archiveAction) {
   invTab = cat;
   invFilter = '';
+  archiveFilter = archiveAction || '';
   navigate('inventory');
 }
 
@@ -1367,8 +1846,141 @@ const CAT_BADGE = { CLOTHING:'badge-clothing', COSMETIC:'badge-cosmetic', FOOTWE
 // Ảnh thật của item luôn được ưu tiên hiện thay vì icon mặc định của category.
 function thumbInner(item) {
   return item.imageUrls && item.imageUrls[0]
-    ? `<img src="${escHtml(item.imageUrls[0])}" alt="${escHtml(item.name||'')}">`
+    ? imgTag(item.imageUrls[0], item.name)
     : (CAT_ICONS[item.category] || '📦');
+}
+
+// ═══════════════════════════════════════════
+//  ẢNH TRÊN SUPABASE STORAGE
+//  Ảnh mới chụp vẫn lưu tạm dạng base64 trong dữ liệu như trước (nên luôn lưu được,
+//  kể cả lúc mất mạng), rồi được chuyển dần lên kho ảnh riêng tư ở chế độ nền.
+//  Trong dữ liệu chỉ còn đường dẫn "sb:<id tài khoản>/<tên file>", nhẹ hơn rất nhiều.
+//  Chỉ bỏ base64 khỏi dữ liệu SAU KHI ảnh đã tải lên thành công.
+// ═══════════════════════════════════════════
+
+const IMG_BUCKET = 'clothes99-images';
+const IMG_PREFIX = 'sb:';
+const SIGN_SECONDS = 7 * 24 * 3600;
+const _signed = new Map();     // đường dẫn → { url, at }
+const _signFailed = new Set(); // ký link lỗi trong phiên này thì thôi, không thử lặp
+let _signQueue = new Set();
+let _signTimer = null;
+
+// Kho ảnh riêng tư: mỗi ảnh hiện qua một link có hạn, xin theo lô để chỉ tốn một lời gọi
+function imgTag(ref, alt, attrs = '') {
+  if (typeof ref !== 'string' || !ref.startsWith(IMG_PREFIX)) {
+    return `<img src="${escHtml(ref)}" alt="${escHtml(alt || '')}" ${attrs}>`;
+  }
+  const path = ref.slice(IMG_PREFIX.length);
+  const hit = _signed.get(path);
+  const fresh = hit && Date.now() - hit.at < (SIGN_SECONDS - 24 * 3600) * 1000;
+  if (!fresh && !_signFailed.has(path)) {
+    _signQueue.add(path);
+    clearTimeout(_signTimer);
+    _signTimer = setTimeout(signPendingImages, 0);
+  }
+  const src = hit ? ` src="${escHtml(hit.url)}"` : '';
+  return `<img data-sb-path="${escHtml(path)}"${src} alt="${escHtml(alt || '')}" ${attrs}>`;
+}
+
+async function signPendingImages() {
+  const paths = [..._signQueue];
+  _signQueue = new Set();
+  if (!paths.length || !currentUser) return;
+  const { data, error } = await sb.storage.from(IMG_BUCKET).createSignedUrls(paths, SIGN_SECONDS);
+  if (error || !Array.isArray(data)) {
+    console.error('Không lấy được link ảnh:', error && error.message);
+    paths.forEach(p => _signFailed.add(p));
+    return;
+  }
+  const now = Date.now();
+  data.forEach(d => {
+    if (d && d.signedUrl && !d.error) _signed.set(d.path, { url: d.signedUrl, at: now });
+    else if (d && d.path) _signFailed.add(d.path);
+  });
+  // Gắn link vào các ảnh đang hiện, không vẽ lại trang (khỏi mất chữ đang nhập dở)
+  document.querySelectorAll('img[data-sb-path]').forEach(img => {
+    const hit = _signed.get(img.dataset.sbPath);
+    if (hit && img.getAttribute('src') !== hit.url) img.src = hit.url;
+  });
+}
+
+// Băm nhẹ nội dung ảnh để đặt tên file: chuyển lại lần nữa thì ghi đè đúng file cũ, không sinh file thừa
+function hashStr(s) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(36);
+}
+
+function dataUrlToBlob(dataUrl) {
+  const m = /^data:([^;,]+)(;base64)?,(.*)$/s.exec(dataUrl);
+  if (!m) return null;
+  const bin = m[2] ? atob(m[3]) : decodeURIComponent(m[3]);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: m[1] });
+}
+
+const IMG_EXT = { 'image/jpeg':'jpg', 'image/png':'png', 'image/webp':'webp', 'image/gif':'gif' };
+let _migratingImages = false;
+let _imageStorageOff = false; // kho ảnh chưa sẵn sàng (chưa chạy file SQL): để nguyên base64
+
+async function migrateImages() {
+  if (_migratingImages || _imageStorageOff || !currentUser || !_cloudReady) return;
+  _migratingImages = true;
+  const uid = currentUser.id;
+  let changed = 0;
+  try {
+    const todo = DB.items.filter(i => Array.isArray(i.imageUrls) && typeof i.imageUrls[0] === 'string'
+      && i.imageUrls[0].startsWith('data:image/'));
+    for (const it of todo) {
+      if (!currentUser || currentUser.id !== uid) break;
+      const dataUrl = it.imageUrls[0];
+      let blob = null;
+      try { blob = dataUrlToBlob(dataUrl); } catch(e) {}
+      if (!blob || !IMG_EXT[blob.type]) continue; // ảnh hỏng hoặc định dạng lạ: để nguyên
+      const path = `${uid}/${it.id}-${hashStr(dataUrl)}.${IMG_EXT[blob.type]}`;
+      const { error } = await sb.storage.from(IMG_BUCKET)
+        .upload(path, blob, { contentType: blob.type, upsert: true, cacheControl: '31536000' });
+      if (error) {
+        console.warn('Chưa chuyển được ảnh lên kho, để nguyên trong dữ liệu:', error.message);
+        _imageStorageOff = true;
+        break;
+      }
+      // Chỉ thay khi món còn đó và ảnh vẫn đúng là ảnh vừa tải lên (chưa bị đổi trong lúc chờ).
+      // Không đổi updatedAt của món, để bản sửa ở máy khác luôn được ưu tiên khi gộp.
+      const cur = getItem(it.id);
+      if (cur && Array.isArray(cur.imageUrls) && cur.imageUrls[0] === dataUrl) {
+        cur.imageUrls = [IMG_PREFIX + path, ...cur.imageUrls.slice(1)];
+        changed++;
+        if (changed % 5 === 0) saveDB(); // lưu từng đợt nhỏ
+      }
+    }
+  } finally {
+    if (changed) saveDB();
+    _migratingImages = false;
+  }
+}
+
+// Gói ảnh trên kho vào bản sao dữ liệu để file backup luôn đủ ảnh
+async function withEmbeddedImages(db) {
+  const out = JSON.parse(JSON.stringify(db));
+  let missing = 0;
+  for (const it of out.items || []) {
+    const ref = Array.isArray(it.imageUrls) && it.imageUrls[0];
+    if (typeof ref !== 'string' || !ref.startsWith(IMG_PREFIX)) continue;
+    try {
+      const { data, error } = await sb.storage.from(IMG_BUCKET).download(ref.slice(IMG_PREFIX.length));
+      if (error || !data) throw error || new Error('không tải được');
+      it.imageUrls[0] = await new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onload = () => res(r.result);
+        r.onerror = () => rej(r.error);
+        r.readAsDataURL(data);
+      });
+    } catch(e) { missing++; }
+  }
+  return { data: out, missing };
 }
 
 function fmt(val, fallback='–') { return val || fallback; }
@@ -1446,7 +2058,23 @@ function renderDashboard() {
       <div class="stat-value" style="color:var(--warning)">${s.sleeping.length}</div>
       <div class="stat-label">Đồ ít dùng</div>
     </div>
+    <div class="stat-card clickable" onclick="goToCategory('ARCHIVE')">
+      <div class="stat-icon-circle" style="background:#F3F4F6">📦</div>
+      <div class="stat-value">${s.decluttered}</div>
+      <div class="stat-label">Lưu trữ</div>
+    </div>
   </div>`;
+
+  const demoItems = getUntouchedDemoItems();
+  if (demoItems.length) {
+    html += `<div class="info-box" style="margin-bottom:14px">
+      Tủ đồ đang có <strong>${demoItems.length} món mẫu</strong> app tạo sẵn để bạn xem thử.
+      <button class="btn btn-sm btn-secondary" style="margin-top:8px;display:flex" onclick="removeDemoData()">Xoá dữ liệu mẫu</button>
+    </div>`;
+  }
+
+  const saleTotal = getSaleTotal();
+  const saleThisMonth = getSaleTotal(new Date().getFullYear(), new Date().getMonth());
 
   const spent = getMonthlySpending();
   const budget = DB.settings.monthlyBudget || 0;
@@ -1468,10 +2096,22 @@ function renderDashboard() {
       <div style="font-size:12px;margin-top:6px;color:${overBudget?'var(--danger)':'var(--text-muted)'}">
         ${overBudget?`Đã vượt ${formatCurrency(-remaining)}`:`Còn lại ${formatCurrency(remaining)}`}
       </div>
+      ${saleThisMonth ? `<div style="font-size:12px;margin-top:4px;color:var(--success)">Thu về từ thanh lý tháng này: ${formatCurrency(saleThisMonth)}</div>` : ''}
     </div>`;
   } else {
     html += `<div style="margin-bottom:14px">
       <button class="btn btn-ghost btn-full" onclick="editBudget()">💰 Đặt ngân sách tháng</button>
+    </div>`;
+  }
+
+  if (saleTotal) {
+    html += `<div class="stat-card clickable" style="margin-bottom:14px;display:flex;align-items:center;gap:12px" onclick="goToCategory('ARCHIVE','SELL')">
+      <div class="stat-icon-circle" style="background:var(--success-light);margin-bottom:0">💰</div>
+      <div style="flex:1">
+        <div style="font-size:13px;color:var(--text-muted)">Thu về từ thanh lý</div>
+        <div style="font-size:18px;font-weight:800;color:var(--success)">${formatCurrency(saleTotal)}</div>
+      </div>
+      <span style="color:var(--text-light)">›</span>
     </div>`;
   }
 
@@ -1622,10 +2262,17 @@ const IDENTITY_FILTERS = ['work','casual','date','gym','formal','travel'];
 
 function renderInventory() {
   // Tabs
-  const tabHtml = INV_TABS.map(t =>
+  const archivedCount = getArchivedItems().length;
+  const tabs = [...INV_TABS, { id:'ARCHIVE', label:`📦 Lưu trữ${archivedCount ? ' (' + archivedCount + ')' : ''}` }];
+  const tabHtml = tabs.map(t =>
     `<button class="tab-btn${invTab===t.id?' active':''}" onclick="setInvTab('${t.id}')">${t.label}</button>`
   ).join('');
   document.getElementById('inv-tabs').innerHTML = tabHtml;
+  // Tab Lưu trữ nằm cuối thanh, trên điện thoại bị khuất: cuộn tab đang chọn vào tầm nhìn
+  const activeTab = document.querySelector('#inv-tabs .tab-btn.active');
+  if (activeTab) activeTab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+
+  if (invTab === 'ARCHIVE') { renderArchive(); return; }
 
   // Filters
   const filterHtml = `<button class="chip chip-sm${invFilter===''?' selected':''}" onclick="setInvFilter('')">Tất cả</button>` +
@@ -1692,6 +2339,77 @@ function renderInventory() {
 
 function setInvTab(tab) { invTab = tab; renderInventory(); }
 function setInvFilter(f) { invFilter = f; renderInventory(); }
+function setArchiveFilter(f) { archiveFilter = f; renderInventory(); }
+
+// CPW hiển thị cho món đã bán: hoà vốn/lời thì nói rõ thay vì hiện con số 0
+function cpwText(item) {
+  const d = getDisposal(item);
+  if (!item.price) return null;
+  if (d && d.action === 'SELL' && d.salePrice) {
+    if (d.salePrice > item.price) return `Lời ${formatCurrency(d.salePrice - item.price)}`;
+    if (d.salePrice === item.price) return 'Hoà vốn';
+  }
+  return 'CPW ' + formatCurrency(getCPW(item));
+}
+
+// Tab Lưu trữ: đồ đã bán / cho / bỏ, mới xử lý nằm trên
+function renderArchive() {
+  const all = getArchivedItems();
+  const counts = {};
+  all.forEach(i => { const a = (getDisposal(i) || {}).action || 'OTHER'; counts[a] = (counts[a] || 0) + 1; });
+
+  let filterHtml = `<button class="chip chip-sm${archiveFilter===''?' selected':''}" onclick="setArchiveFilter('')">Tất cả (${all.length})</button>`;
+  Object.keys(DISPOSAL_LABELS).forEach(a => {
+    if (!counts[a]) return;
+    filterHtml += `<button class="chip chip-sm${archiveFilter===a?' selected':''}" onclick="setArchiveFilter('${a}')">${DISPOSAL_ICONS[a]} ${DISPOSAL_LABELS[a]} (${counts[a]})</button>`;
+  });
+  if (counts.OTHER) {
+    filterHtml += `<button class="chip chip-sm${archiveFilter==='OTHER'?' selected':''}" onclick="setArchiveFilter('OTHER')">Khác (${counts.OTHER})</button>`;
+  }
+  document.getElementById('inv-filters').innerHTML = filterHtml;
+
+  let items = all;
+  if (archiveFilter) items = items.filter(i => ((getDisposal(i) || {}).action || 'OTHER') === archiveFilter);
+  items = items.slice().sort((a, b) =>
+    ((getDisposal(b) || {}).date || '').localeCompare((getDisposal(a) || {}).date || ''));
+
+  let html = '';
+  if (!all.length) {
+    html = `<div class="empty">
+      <div class="empty-icon">📦</div>
+      <h3>Chưa có món nào trong Lưu trữ</h3>
+      <p>Đồ đã bán, cho, tái chế hay bỏ đi sẽ nằm ở đây, kèm đủ lịch sử dùng.</p>
+    </div>`;
+  } else {
+    const saleSum = items.reduce((s, i) => {
+      const d = getDisposal(i);
+      return s + (d && d.action === 'SELL' ? (d.salePrice || 0) : 0);
+    }, 0);
+    html = `<p style="font-size:13px;color:var(--text-muted);margin-bottom:12px">
+      ${items.length} món${saleSum ? ` · Thu về ${formatCurrency(saleSum)}` : ''}
+    </p><div class="gap-8">`;
+    items.forEach(item => {
+      const d = getDisposal(item) || {};
+      const count = getUsageCount(item.id);
+      const cpw = cpwText(item);
+      let badges = `<span class="badge badge-archive">${d.action ? DISPOSAL_ICONS[d.action] + ' ' + DISPOSAL_LABELS[d.action] : 'Đã xử lý'}</span>`;
+      if (d.action === 'SELL' && d.salePrice) badges += `<span class="badge badge-success">Thu về ${formatCurrency(d.salePrice)}</span>`;
+      if (cpw) badges += `<span class="badge badge-muted">${cpw}</span>`;
+      const codeLabel = item.itemCode ? `[${item.itemCode}] ` : '';
+      html += `<div class="item-card archived" onclick="navigate('detail',{id:'${item.id}'})">
+        <div class="item-thumb">${thumbInner(item)}</div>
+        <div class="item-info">
+          <div class="item-name">${escHtml(item.name)}</div>
+          <div class="item-meta">${codeLabel}${count} lần dùng${d.date ? ' · ' + fmtDate(d.date) : ''}</div>
+          <div class="item-badges">${badges}</div>
+        </div>
+      </div>`;
+    });
+    html += `</div>`;
+    if (!items.length) html = `<div class="empty"><p>Không có món nào khớp bộ lọc.</p></div>`;
+  }
+  document.getElementById('inventory-content').innerHTML = html;
+}
 
 // ═══════════════════════════════════════════
 //  ADD / EDIT ITEM
@@ -1794,7 +2512,7 @@ function renderAddFields() {
       <span style="font-size:14px;color:var(--text-muted)">Chọn ảnh từ máy</span>
       <input type="file" accept="image/*" onchange="handleImageUpload(event)" style="display:none">
     </label>
-    ${existingImg?`<img id="img-preview" src="${escHtml(existingImg)}" style="width:100%;max-height:180px;object-fit:cover;border-radius:var(--r-sm);margin-top:8px">`:`<img id="img-preview" style="display:none;width:100%;max-height:180px;object-fit:cover;border-radius:var(--r-sm);margin-top:8px">`}
+    ${existingImg?imgTag(existingImg, '', 'id="img-preview" style="width:100%;max-height:180px;object-fit:cover;border-radius:var(--r-sm);margin-top:8px"'):`<img id="img-preview" style="display:none;width:100%;max-height:180px;object-fit:cover;border-radius:var(--r-sm);margin-top:8px">`}
   </div>`;
 
   // Category-specific
@@ -2007,7 +2725,8 @@ function submitItem(e) {
 
   const base = {
     category: addCategory,
-    status: 'ACTIVE',
+    // Sửa một món trong Lưu trữ thì món vẫn ở Lưu trữ, không tự quay về tủ đồ
+    status: editingItem ? (editingItem.status || 'ACTIVE') : 'ACTIVE',
     name,
     brand: gv('f-brand'),
     price: parseFloat(gv('f-price')) || null,
@@ -2056,6 +2775,7 @@ function submitItem(e) {
   saveItem(base);
   _pendingImage = null;
   showToast(editingItem ? '✓ Đã cập nhật!' : '✓ Đã thêm vào tủ đồ!');
+  setTimeout(migrateImages, 1500);
   navigate('inventory');
 }
 
@@ -2083,9 +2803,10 @@ function renderDetail(id) {
   const cpw = getCPW(item);
   const exp = getExpiryStatus(item);
   const logs = getUsageLogs(id).sort((a,b) => new Date(b.usedAt)-new Date(a.usedAt)).slice(0,12);
-  const sleeping = isSleeping(item);
-  const recs = getDeclutterRecommendations();
-  const needsDeclutter = recs.find(r => r.id === id);
+  const archived = item.status === 'DECLUTTERED';
+  const disposal = getDisposal(item);
+  const sold = archived && disposal && disposal.action === 'SELL' && disposal.salePrice;
+  const sleeping = !archived && isSleeping(item);
 
   // Hero
   let heroHtml = `<div class="item-hero">${thumbInner(item)}</div>`;
@@ -2096,13 +2817,26 @@ function renderDetail(id) {
     <div style="font-size:22px;font-weight:800">${count}</div>
     <div style="font-size:11px;color:var(--text-muted)">Lần dùng</div>
   </div>`;
-  if (cpw) {
+  if (sold && item.price) {
+    // Đã bán: hiện CPW thực (đã trừ tiền thu về) cạnh CPW gốc
+    const gross = getGrossCPW(item);
+    statsHtml += `<div style="flex:1;text-align:center">
+      <div style="font-size:18px;font-weight:800;color:var(--success)">${cpwText(item).replace(/^CPW /,'')}</div>
+      <div style="font-size:11px;color:var(--text-muted)">CPW thực</div>
+    </div>
+    <div style="flex:1;text-align:center">
+      <div style="font-size:16px;font-weight:700;color:var(--text-muted);text-decoration:line-through">${formatCurrency(gross)}</div>
+      <div style="font-size:11px;color:var(--text-muted)">CPW gốc</div>
+    </div>`;
+  } else if (cpw) {
     statsHtml += `<div style="flex:1;text-align:center">
       <div style="font-size:22px;font-weight:800;color:${cpw<10000?'var(--success)':cpw<50000?'var(--warning)':'var(--danger)'}">${formatCurrency(cpw)}</div>
       <div style="font-size:11px;color:var(--text-muted)">CPW</div>
     </div>`;
   }
-  if (exp) {
+  if (sold) {
+    // ô thứ ba đã là CPW gốc
+  } else if (exp && !archived) {
     statsHtml += `<div style="flex:1;text-align:center">
       <div style="font-size:16px;font-weight:700" class="${exp.cls}">${exp.label}</div>
       <div style="font-size:11px;color:var(--text-muted)">Hạn dùng</div>
@@ -2117,7 +2851,18 @@ function renderDetail(id) {
 
   // Alerts
   let alertsHtml = '';
-  if (exp && exp.urgent) {
+  if (archived) {
+    const d = disposal || {};
+    alertsHtml += `<div class="archive-box">
+      <div style="font-weight:700;margin-bottom:4px">📦 Đã chuyển vào Lưu trữ</div>
+      <div style="font-size:13px;color:var(--text-muted);line-height:1.7">
+        ${d.action ? DISPOSAL_ICONS[d.action] + ' ' + DISPOSAL_LABELS[d.action] : 'Đã xử lý'}${d.date ? ' · ' + fmtDate(d.date) : ''}
+        ${d.action === 'SELL' ? `<br>Giá thanh lý: <strong style="color:var(--text)">${d.salePrice ? formatCurrency(d.salePrice) : 'chưa nhập'}</strong>` : ''}
+        ${d.notes ? `<br>Ghi chú: ${escHtml(d.notes)}` : ''}
+      </div>
+    </div>`;
+  }
+  if (exp && exp.urgent && !archived) {
     alertsHtml += `<div class="rec-box skip" style="margin:14px 16px 0">
       <div class="rec-title">⚠️ Sản phẩm ${exp.days < 0 ? 'đã hết hạn' : 'sắp hết hạn'}</div>
       <div class="rec-note">${exp.days < 0 ? 'Không nên tiếp tục sử dụng.' : `Còn khoảng ${exp.days} ngày. Cân nhắc dùng hết hoặc xử lý.`}</div>
@@ -2202,16 +2947,25 @@ function renderDetail(id) {
   }
 
   // Actions
-  detailHtml += `<div class="detail-section">
-    <button class="btn btn-secondary btn-full" style="margin-bottom:8px" onclick="quickLogToday('${id}')">
-      ✓ Đánh dấu đã dùng hôm nay
-    </button>`;
-  if (needsDeclutter) {
-    detailHtml += `<button class="btn btn-ghost btn-full" onclick="showDeclutterModal('${id}')">
-      🌿 Xử lý món đồ này
-    </button>`;
+  if (archived) {
+    detailHtml += `<div class="detail-section">
+      <button class="btn btn-secondary btn-full" style="margin-bottom:8px" onclick="showDisposalForm('${id}')">
+        ✎ Sửa thông tin thanh lý
+      </button>
+      <button class="btn btn-ghost btn-full" onclick="confirmRestore('${id}')">
+        ↩ Khôi phục về tủ đồ
+      </button>
+    </div>`;
+  } else {
+    detailHtml += `<div class="detail-section">
+      <button class="btn btn-secondary btn-full" style="margin-bottom:8px" onclick="quickLogToday('${id}')">
+        ✓ Đánh dấu đã dùng hôm nay
+      </button>
+      <button class="btn btn-ghost btn-full" onclick="showDeclutterModal('${id}')">
+        🌿 Bán / Cho / Bỏ món này
+      </button>
+    </div>`;
   }
-  detailHtml += `</div>`;
 
   document.getElementById('detail-content').innerHTML = heroHtml + statsHtml + alertsHtml + detailHtml;
 }
@@ -2225,72 +2979,107 @@ function quickLogToday(itemId) {
 //  LOG USAGE MODAL
 // ═══════════════════════════════════════════
 
+// Nhóm để chọn nhanh khi ghi lượt dùng. Quần áo tách theo loại trang phục.
+const LOG_GROUPS = [
+  { id:'top',       label:'👕 Áo',       match: i => i.category === 'CLOTHING' && i.clothingType === 'top' },
+  { id:'bottom',    label:'👖 Quần',     match: i => i.category === 'CLOTHING' && i.clothingType === 'bottom' },
+  { id:'dress',     label:'👗 Váy',      match: i => i.category === 'CLOTHING' && i.clothingType === 'dress' },
+  { id:'outerwear', label:'🧥 Áo khoác', match: i => i.category === 'CLOTHING' && i.clothingType === 'outerwear' },
+  { id:'underwear', label:'🩲 Đồ lót',   match: i => i.category === 'CLOTHING' && i.clothingType === 'underwear' },
+  { id:'accessory', label:'🧣 Phụ kiện', match: i => i.category === 'CLOTHING' && i.clothingType === 'accessory' },
+  { id:'FOOTWEAR',  label:'👟 Giày',     match: i => i.category === 'FOOTWEAR' },
+  { id:'BAG',       label:'👜 Túi',      match: i => i.category === 'BAG' },
+  { id:'COSMETIC',  label:'💄 Mỹ phẩm',  match: i => i.category === 'COSMETIC' },
+];
+
+function logGroupOf(item) {
+  const g = LOG_GROUPS.find(g => g.match(item));
+  return g ? g.id : 'OTHER';
+}
+
+let logGroup = 'ALL';
+
 function renderLogUsageModal() {
+  logGroup = 'ALL';
   const activeItems = getItems({}).filter(i => i.status === 'ACTIVE');
   if (!activeItems.length) {
     document.getElementById('modal-log-content').innerHTML = `<p style="color:var(--text-muted);padding:16px 0">Chưa có đồ trong tủ.</p>`;
     return;
   }
 
+  // Món dùng gần đây lên đầu: hay mặc lại thì tìm nhanh hơn
+  const sorted = activeItems.slice().sort((a, b) =>
+    (getLastUsed(b.id) || '').localeCompare(getLastUsed(a.id) || ''));
+
+  const counts = {};
+  sorted.forEach(i => { const g = logGroupOf(i); counts[g] = (counts[g] || 0) + 1; });
+  const groups = [
+    { id:'ALL', label:'Tất cả' },
+    ...LOG_GROUPS.filter(g => counts[g.id]),
+    ...(counts.OTHER ? [{ id:'OTHER', label:'Khác' }] : []),
+  ];
+  if (!groups.some(g => g.id === logGroup)) logGroup = 'ALL';
+
   let html = `
-  <div style="padding:8px 0 12px">
+  <div style="padding:8px 0 0">
+    <div class="log-cats" id="log-cats">
+      ${groups.map(g => `<button type="button" class="chip chip-sm${logGroup===g.id?' selected':''}" data-group="${g.id}" onclick="setLogGroup('${g.id}')">${g.label} <span style="opacity:.6">${g.id==='ALL'?sorted.length:counts[g.id]}</span></button>`).join('')}
+    </div>
     <input class="form-input" id="log-search" placeholder="🔍 Tìm theo tên đồ..." oninput="filterLogItems()" style="margin-bottom:10px">
-    <p style="font-size:14px;color:var(--text-muted);margin-bottom:12px">Chọn những món đã mặc/dùng hôm nay:</p>
     <div id="log-items" class="gap-8">`;
 
-  const grouped = {CLOTHING:[], FOOTWEAR:[], BAG:[], COSMETIC:[]};
-  activeItems.forEach(i => { if (grouped[i.category]) grouped[i.category].push(i); });
-
-  ['CLOTHING','FOOTWEAR','BAG','COSMETIC'].forEach(cat => {
-    if (!grouped[cat].length) return;
-    html += `<div data-cat-header style="font-size:12px;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.5px;margin:6px 0 4px">${CAT_LABELS[cat]}</div>`;
-    grouped[cat].forEach(item => {
-      const searchKey = (item.name + ' ' + (item.brand||'')).toLowerCase();
-      html += `<label data-name="${escHtml(searchKey)}" style="display:flex;align-items:center;gap:10px;padding:10px;background:var(--bg);border-radius:var(--r-sm);cursor:pointer">
-        <input type="checkbox" name="log-item" value="${item.id}" style="width:18px;height:18px;accent-color:var(--primary)">
-        <span style="font-size:14px;font-weight:500">${escHtml(item.name)}</span>
-        <span style="font-size:12px;color:var(--text-muted);margin-left:auto">${item.brand||''}</span>
-      </label>`;
-    });
+  sorted.forEach(item => {
+    const searchKey = (item.name + ' ' + (item.brand||'') + ' ' + (item.itemCode||'')).toLowerCase();
+    html += `<label class="log-row" data-name="${escHtml(searchKey)}" data-group="${logGroupOf(item)}">
+      <input type="checkbox" name="log-item" value="${item.id}" onchange="onLogCheck(this)" style="width:18px;height:18px;accent-color:var(--primary);flex-shrink:0">
+      <span class="log-thumb">${thumbInner(item)}</span>
+      <span style="flex:1;min-width:0">
+        <span style="display:block;font-size:14px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escHtml(item.name)}</span>
+        <span style="display:block;font-size:12px;color:var(--text-muted)">${escHtml(item.brand||'')}${item.brand?' · ':''}${fmtDaysAgo(getLastUsed(item.id))}</span>
+      </span>
+    </label>`;
   });
 
   html += `</div>
     <p id="log-empty" style="display:none;color:var(--text-muted);font-size:13px;text-align:center;padding:12px 0">Không tìm thấy món nào.</p>
-    <div class="form-group" style="margin-top:12px">
+    <div class="form-group" style="margin-top:12px;margin-bottom:0">
       <label class="form-label">Ghi chú <span class="opt">tùy chọn</span></label>
       <input class="form-input" id="log-notes" placeholder="Đi làm, đi chơi, ở nhà...">
     </div>
-    <button class="btn btn-primary btn-full" onclick="submitLogUsage()">Lưu lại</button>
+    <div class="log-footer">
+      <button class="btn btn-primary btn-full" id="log-submit" onclick="submitLogUsage()">Chọn món đã dùng</button>
+    </div>
   </div>`;
 
   document.getElementById('modal-log-content').innerHTML = html;
+  filterLogItems();
 }
 
-// Lọc danh sách trong modal ghi log theo tên/thương hiệu, ẩn luôn tiêu đề
-// category nếu không còn món nào khớp trong nhóm đó.
+function setLogGroup(id) {
+  logGroup = id;
+  document.querySelectorAll('#log-cats .chip').forEach(c => c.classList.toggle('selected', c.dataset.group === id));
+  filterLogItems();
+}
+
+// Lọc theo phân loại và ô tìm kiếm. Chỉ ẩn/hiện, nên món đã tick ở phân loại
+// khác vẫn giữ nguyên khi chuyển qua lại.
 function filterLogItems() {
   const q = (document.getElementById('log-search').value || '').trim().toLowerCase();
-  const container = document.getElementById('log-items');
-  const children = [...container.children];
-  let currentHeader = null;
-  let headerHasVisible = false;
   let anyVisible = false;
-
-  children.forEach(el => {
-    if (el.dataset.catHeader !== undefined) {
-      if (currentHeader) currentHeader.style.display = headerHasVisible ? '' : 'none';
-      currentHeader = el;
-      headerHasVisible = false;
-    } else if (el.tagName === 'LABEL') {
-      const visible = !q || (el.dataset.name || '').includes(q);
-      el.style.display = visible ? 'flex' : 'none';
-      if (visible) { headerHasVisible = true; anyVisible = true; }
-    }
+  document.querySelectorAll('#log-items .log-row').forEach(el => {
+    const visible = (logGroup === 'ALL' || el.dataset.group === logGroup) &&
+      (!q || (el.dataset.name || '').includes(q));
+    el.style.display = visible ? 'flex' : 'none';
+    if (visible) anyVisible = true;
   });
-  if (currentHeader) currentHeader.style.display = headerHasVisible ? '' : 'none';
-
   const emptyMsg = document.getElementById('log-empty');
   if (emptyMsg) emptyMsg.style.display = anyVisible ? 'none' : 'block';
+}
+
+function onLogCheck(cb) {
+  cb.closest('.log-row').classList.toggle('checked', cb.checked);
+  const n = document.querySelectorAll('input[name="log-item"]:checked').length;
+  document.getElementById('log-submit').textContent = n ? `Lưu (${n} món)` : 'Chọn món đã dùng';
 }
 
 function submitLogUsage() {
@@ -2620,8 +3409,9 @@ function renderDeclutter() {
   // Decluttered count
   const doneCount = DB.items.filter(i => i.status === 'DECLUTTERED').length;
   if (doneCount > 0) {
-    html += `<div class="info-box" style="margin-top:16px">
+    html += `<div class="info-box" style="margin-top:16px;cursor:pointer" onclick="goToCategory('ARCHIVE')">
       🎊 Đã xử lý <strong>${doneCount} món</strong> từ trước đến nay. Tủ đồ đang ngày càng gọn hơn!
+      <div style="margin-top:4px;font-weight:600">Xem trong Lưu trữ →</div>
     </div>`;
   }
 
@@ -2643,7 +3433,7 @@ function showDeclutterModal(itemId) {
     <div style="font-weight:600;margin-bottom:6px">${escHtml(item.name)}</div>
     <div style="font-size:13px;color:var(--text-muted)">
       ${count} lần dùng
-      ${days ? ` · Dùng gần nhất ${fmtDaysAgo(getLastUsed(itemId))}` : ' · Chưa dùng lần nào'}
+      ${days !== null ? ` · Dùng gần nhất ${fmtDaysAgo(getLastUsed(itemId))}` : ' · Chưa có ngày dùng'}
       ${cpw ? ` · CPW ${formatCurrency(cpw)}` : ''}
       ${exp ? ` · ${exp.label}` : ''}
     </div>
@@ -2655,12 +3445,12 @@ function showDeclutterModal(itemId) {
     <button class="action-btn keep" onclick="doDeclutter('${itemId}','KEEP')">
       <span class="a-icon">💚</span>
       <span class="a-label">Giữ lại</span>
-      <span class="a-desc">Vẫn có giá trị</span>
+      <span class="a-desc">Không nhắc lại trong ${KEEP_SNOOZE_DAYS} ngày</span>
     </button>
     <button class="action-btn sell" onclick="doDeclutter('${itemId}','SELL')">
       <span class="a-icon">💰</span>
       <span class="a-label">Bán lại</span>
-      <span class="a-desc">Thu hồi một phần</span>
+      <span class="a-desc">Ghi giá thanh lý</span>
     </button>
     <button class="action-btn donate" onclick="doDeclutter('${itemId}','DONATE')">
       <span class="a-icon">🤝</span>
@@ -2673,34 +3463,130 @@ function showDeclutterModal(itemId) {
       <span class="a-desc">Xử lý có trách nhiệm</span>
     </button>
   </div>
-  <button class="btn btn-ghost btn-full" style="margin-top:8px" onclick="doDeclutter('${itemId}','MEMORY_KEEP')">
-    📸 Lưu ký ức rồi bỏ
-  </button>`;
+  <div style="display:flex;gap:8px;margin-top:8px">
+    <button class="btn btn-ghost" style="flex:1" onclick="doDeclutter('${itemId}','DISCARD')">🗑️ Vứt bỏ</button>
+    <button class="btn btn-ghost" style="flex:1" onclick="doDeclutter('${itemId}','MEMORY_KEEP')">📸 Lưu ký ức rồi bỏ</button>
+  </div>
+  <p style="font-size:12px;color:var(--text-muted);margin-top:10px;text-align:center">
+    Món đã xử lý chuyển vào Tủ đồ → 📦 Lưu trữ, giữ nguyên lịch sử dùng.
+  </p>`;
 
   document.getElementById('modal-declutter-title').textContent = 'Xử lý: ' + item.name;
   document.getElementById('modal-declutter-body').innerHTML = modalHtml;
   openModal('modal-declutter-action');
 }
 
+function afterDeclutterChange() {
+  if (currentPage === 'declutter') renderDeclutter();
+  else renderPage(currentPage, currentParams);
+}
+
 function doDeclutter(itemId, action) {
   if (action === 'KEEP') {
-    // Just close modal, mark item as reviewed (no action needed)
+    keepItem(itemId);
     closeModal('modal-declutter-action');
-    showToast('✓ Đã ghi nhận giữ lại!');
+    showToast(`✓ Giữ lại. App sẽ không gợi ý dọn món này trong ${KEEP_SNOOZE_DAYS} ngày`);
+    afterDeclutterChange();
+    return;
+  }
+  if (action === 'SELL') {
+    // Bán thì hỏi thêm giá thanh lý để tính lại CPW
+    showDisposalForm(itemId, 'SELL');
     return;
   }
 
-  let msg = '';
-  if (action === 'SELL') msg = 'Đã đánh dấu để bán 💰';
-  else if (action === 'DONATE') msg = 'Đã đánh dấu để tặng 🤝';
-  else if (action === 'RECYCLE') msg = 'Đã đánh dấu để tái chế ♻️';
-  else if (action === 'MEMORY_KEEP') msg = '📸 Đã lưu ký ức và xử lý';
+  const msg = {
+    DONATE: '🤝 Đã chuyển vào Lưu trữ: Tặng/Cho',
+    RECYCLE: '♻️ Đã chuyển vào Lưu trữ: Tái chế',
+    DISCARD: '🗑️ Đã chuyển vào Lưu trữ: Vứt bỏ',
+    MEMORY_KEEP: '📸 Đã lưu ký ức và chuyển vào Lưu trữ',
+  }[action] || 'Đã chuyển vào Lưu trữ';
 
   saveDeclutter(itemId, action, '');
   closeModal('modal-declutter-action');
   showToast(msg);
-  renderDeclutter();
-  if (currentPage === 'dashboard') renderDashboard();
+  afterDeclutterChange();
+}
+
+/**
+ * Form thông tin thanh lý. Dùng cho hai việc:
+ * - newAction có giá trị: món đang ở tủ đồ, chuẩn bị chuyển vào Lưu trữ.
+ * - không có: sửa thông tin của món đã ở Lưu trữ.
+ */
+function showDisposalForm(itemId, newAction) {
+  const item = getItem(itemId);
+  if (!item) return;
+  const cur = newAction ? { action: newAction } : (getDisposal(item) || {});
+  const action = cur.action || 'SELL';
+  const dateVal = (cur.date || new Date().toISOString()).slice(0, 10);
+
+  const actionChips = Object.keys(DISPOSAL_LABELS).map(a =>
+    `<div class="chip chip-sm${action===a?' selected':''}" data-val="${a}" onclick="toggleChipSingle('','dp-action',this);onDisposalActionChange()">${DISPOSAL_ICONS[a]} ${DISPOSAL_LABELS[a]}</div>`
+  ).join('');
+
+  document.getElementById('modal-declutter-title').textContent =
+    (newAction ? 'Bán lại: ' : 'Thông tin thanh lý: ') + item.name;
+  document.getElementById('modal-declutter-body').innerHTML = `
+    ${newAction ? '' : `<div class="form-group">
+      <label class="form-label">Hình thức</label>
+      <div class="chip-group">${actionChips}</div>
+    </div>`}
+    <input type="hidden" id="dp-action" value="${action}">
+    <div class="form-group" id="dp-price-group" style="${action==='SELL'?'':'display:none'}">
+      <label class="form-label">Giá thanh lý <span class="opt">tùy chọn</span></label>
+      <input class="form-input" id="dp-price" type="number" min="0" inputmode="numeric" placeholder="VD: 150000" value="${cur.salePrice || ''}">
+      <div class="form-hint">${item.price ? `Giá mua ${formatCurrency(item.price)}. ` : ''}Tiền thu về được trừ vào giá mua để tính CPW thực.</div>
+    </div>
+    <div class="form-group">
+      <label class="form-label">Ngày</label>
+      <input class="form-input" id="dp-date" type="date" value="${dateVal}">
+    </div>
+    <div class="form-group">
+      <label class="form-label">Ghi chú <span class="opt">tùy chọn</span></label>
+      <input class="form-input" id="dp-notes" placeholder="Bán cho ai, ở đâu..." value="${escHtml(cur.notes || '')}">
+    </div>
+    <button class="btn btn-primary btn-full" style="margin-bottom:8px" onclick="submitDisposalForm('${itemId}', ${newAction ? 'true' : 'false'})">
+      ${newAction ? 'Chuyển vào Lưu trữ' : 'Lưu thay đổi'}
+    </button>
+    <button class="btn btn-ghost btn-full" onclick="${newAction ? `showDeclutterModal('${itemId}')` : `closeModal('modal-declutter-action')`}">
+      ${newAction ? '← Quay lại' : 'Huỷ'}
+    </button>`;
+  openModal('modal-declutter-action');
+}
+
+function onDisposalActionChange() {
+  const a = document.getElementById('dp-action').value;
+  document.getElementById('dp-price-group').style.display = a === 'SELL' ? '' : 'none';
+}
+
+function submitDisposalForm(itemId, isNew) {
+  // Bấm lại vào nút đang chọn sẽ bỏ chọn; khi đó giữ hình thức cũ
+  const action = document.getElementById('dp-action').value ||
+    (isNew ? 'SELL' : ((getDisposal(getItem(itemId)) || {}).action || 'SELL'));
+  const priceRaw = (document.getElementById('dp-price').value || '').trim();
+  const salePrice = priceRaw ? Math.max(0, Math.round(parseFloat(priceRaw)) || 0) : null;
+  const d = document.getElementById('dp-date').value;
+  const date = d ? new Date(d + 'T12:00:00').toISOString() : new Date().toISOString();
+  const notes = document.getElementById('dp-notes').value.trim();
+
+  if (isNew) {
+    saveDeclutter(itemId, action, notes, { salePrice, date });
+    showToast(salePrice ? `💰 Đã bán, thu về ${formatCurrency(salePrice)}` : '💰 Đã chuyển vào Lưu trữ: Bán lại');
+  } else {
+    updateDisposal(itemId, { action, salePrice: action === 'SELL' ? salePrice : null, date, notes });
+    showToast('✓ Đã cập nhật');
+  }
+  closeModal('modal-declutter-action');
+  afterDeclutterChange();
+}
+
+function confirmRestore(itemId) {
+  const item = getItem(itemId);
+  if (!item) return;
+  if (!confirm(`Đưa "${item.name}" về lại tủ đồ?\n\nThông tin thanh lý của món này sẽ được bỏ đi, lịch sử dùng giữ nguyên.`)) return;
+  restoreItem(itemId);
+  showToast('↩ Đã đưa về tủ đồ');
+  renderDetail(itemId);
 }
 
 // ═══════════════════════════════════════════
@@ -2735,16 +3621,14 @@ function init() {
   }
 }
 
-// Chờ trạng thái đăng nhập trước khi khởi động app (thay vì gọi init() trực tiếp)
+// Chờ trạng thái đăng nhập trước khi khởi động app (thay vì gọi init() trực tiếp).
+// Supabase khuyến cáo không gọi hàm Supabase khác ngay trong callback này,
+// nên đẩy sang lượt chạy sau bằng setTimeout.
 sb.auth.onAuthStateChange((event, session) => {
-  if (session) {
-    // Không await supabase trong callback này (tránh deadlock); bỏ qua TOKEN_REFRESHED/SIGNED_IN lặp lại
-    if (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') return;
-    setTimeout(startApp, 0);
-  } else {
-    _startedFor = null; currentUser = null; _syncReady = false;
-    showAuthGate();
-  }
+  setTimeout(() => {
+    if (session && session.user) startApp(session.user);
+    else handleSignedOut();
+  }, 0);
 });
 
 if ('serviceWorker' in navigator) {
