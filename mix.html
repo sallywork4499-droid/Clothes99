@@ -526,15 +526,21 @@ function usedElsewhere(itemId, exceptDefIndex) {
   });
 }
 
+// Tìm không cần gõ dấu: "ao so mi" vẫn ra "Áo sơ mi"
+function normText(s) {
+  return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd').replace(/Đ/g, 'D').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
 function renderPickerList() {
   const def = SLOTS_DEF[pickerDefIndex];
-  const q = (document.getElementById('picker-search').value || '').trim().toLowerCase();
+  const q = normText(document.getElementById('picker-search').value);
 
   let list = wardrobeItems.filter(i => i.category === def.cat);
   if (def.excludeType) list = list.filter(i => i.clothingType !== def.excludeType);
   if (def.onlyType) list = list.filter(i => i.clothingType === def.onlyType);
   list = list.filter(i => !usedElsewhere(i.id, pickerDefIndex));
-  if (q) list = list.filter(i => (i.name+' '+(i.brand||'')).toLowerCase().includes(q));
+  if (q) list = list.filter(i => { const k = normText([i.name, i.brand, i.itemCode, i.color].filter(Boolean).join(' ')); return q.split(' ').every(w => k.includes(w)); });
 
   const container = document.getElementById('picker-list');
   const currentVal = getSlotValue(def);
@@ -665,7 +671,7 @@ function openOutfitDetail(id) {
       <div class="detail-thumb">${it?thumbInner(it):'❓'}</div>
       <div>
         <div class="detail-slotlabel">${def.label}</div>
-        <div class="detail-itemname">${it?escHtml(it.name):'(món đã bị xoá khỏi tủ đồ)'}${isArchived(it)?' <span style="color:var(--text-muted);font-weight:400">(đã chuyển vào Lưu trữ)</span>':''}</div>
+        <div class="detail-itemname">${it?escHtml(it.name):'(món đã bị xoá khỏi tủ đồ)'}${isArchived(it)?` <span style="color:var(--text-muted);font-weight:400">(${it.disposal && it.disposal.action === 'CONSIGN' ? 'đang ký gửi' : 'đã chuyển vào Lưu trữ'})</span>`:''}</div>
       </div>
     </div>`;
   }).join('');

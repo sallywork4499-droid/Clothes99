@@ -337,9 +337,18 @@
     .log-thumb img{width:100%;height:100%;object-fit:cover;}
     .log-footer{position:sticky;bottom:0;background:var(--surface);padding:10px 0 12px;margin-top:8px;
       border-top:1px solid var(--border);}
+    .log-top{position:sticky;top:0;z-index:2;background:var(--surface);padding-top:8px;}
+
+    /* ── TÌM KIẾM ── */
+    .search-wrap{position:relative;}
+    .search-wrap .form-input{padding-right:40px;}
+    .search-clear{position:absolute;right:4px;top:50%;transform:translateY(-50%);border:none;background:none;
+      font-size:15px;color:var(--text-muted);padding:8px 10px;cursor:pointer;display:none;}
+    .search-wrap.has-q .search-clear{display:block;}
+    .inv-search{padding:10px 16px 0;}
 
     @media(min-width:480px){
-      .page-content,.tab-bar,.filter-bar{max-width:480px;margin-left:auto;margin-right:auto;}
+      .page-content,.tab-bar,.filter-bar,.inv-search{max-width:480px;margin-left:auto;margin-right:auto;}
       .page-header{max-width:480px;margin:0 auto;left:0;right:0;}
     }
   </style>
@@ -399,6 +408,11 @@
       <button class="btn btn-sm btn-secondary" onclick="navigate('add')">+ Thêm</button>
     </div>
     <div class="tab-bar" id="inv-tabs"></div>
+    <div class="inv-search"><div class="search-wrap" id="inv-search-wrap">
+      <input class="form-input" id="inv-search" type="text" enterkeyhint="search" autocomplete="off"
+        placeholder="🔍 Tìm theo tên, hãng, mã, màu..." oninput="onInvSearch()">
+      <button type="button" class="search-clear" onclick="clearInvSearch()" aria-label="Xoá tìm kiếm">✕</button>
+    </div></div>
     <div class="filter-bar" id="inv-filters"></div>
     <div class="page-content" id="inventory-content"></div>
   </div>
@@ -1475,7 +1489,7 @@ function getDaysSinceLastUsed(itemId) {
 // CPW. Món đã bán thì trừ tiền thu về khỏi giá mua (CPW thực);
 // thu về bằng hoặc hơn giá mua thì CPW = 0.
 function getCPW(item) {
-  if (!item.price) return null;
+  if (!item.price || item.category === 'COSMETIC') return null;
   const count = getUsageCount(item.id);
   const cost = getNetCost(item);
   if (count === 0) return cost;
@@ -1484,7 +1498,7 @@ function getCPW(item) {
 
 // CPW chỉ tính theo giá mua, không trừ tiền thanh lý
 function getGrossCPW(item) {
-  if (!item.price) return null;
+  if (!item.price || item.category === 'COSMETIC') return null;
   const count = getUsageCount(item.id);
   return count === 0 ? item.price : Math.round(item.price / count);
 }
@@ -1498,9 +1512,70 @@ function getNetCost(item) {
 // ── Lưu trữ: đồ đã bán / cho / bỏ ──
 
 const DISPOSAL_LABELS = {
-  SELL: 'Bán lại', DONATE: 'Tặng/Cho', RECYCLE: 'Tái chế', DISCARD: 'Vứt bỏ', MEMORY_KEEP: 'Lưu ký ức',
+  SELL: 'Bán lại', CONSIGN: 'Đang ký gửi', DONATE: 'Tặng/Cho', RECYCLE: 'Tái chế', DISCARD: 'Vứt bỏ', MEMORY_KEEP: 'Lưu ký ức',
+  USED_UP: 'Dùng hết',
 };
-const DISPOSAL_ICONS = { SELL:'💰', DONATE:'🤝', RECYCLE:'♻️', DISCARD:'🗑️', MEMORY_KEEP:'📸' };
+const DISPOSAL_ICONS = { SELL:'💰', CONSIGN:'🏷️', DONATE:'🤝', RECYCLE:'♻️', DISCARD:'🗑️', MEMORY_KEEP:'📸', USED_UP:'✅' };
+
+// ── Mỹ phẩm: theo dõi theo thời gian (ngày mua → ngày dùng hết) + hạn sử dụng.
+// Không đếm lượt dùng vì mỹ phẩm dùng hằng ngày. Dùng hết = chuyển vào Lưu trữ
+// với hình thức USED_UP (status DECLUTTERED nên bản cũ cũng tự bỏ qua món này).
+const COSMETIC_STEP_LABELS = {cleanser:'Tẩy trang/Rửa mặt',toner:'Toner',serum:'Serum',moisturizer:'Dưỡng ẩm',
+  sunscreen:'Chống nắng','eye-cream':'Mắt',mask:'Mặt nạ',makeup:'Makeup','hair-body':'Tóc/Body'};
+function isUsedUp(item) {
+  const d = getDisposal(item);
+  return !!(d && d.action === 'USED_UP');
+}
+// Số ngày từ lúc mua đến lúc dùng hết (đang dùng thì tính đến hôm nay)
+function cosmeticDays(item) {
+  if (!item || !item.purchaseDate) return null;
+  const end = isUsedUp(item) ? new Date(getDisposal(item).date) : new Date();
+  return Math.max(0, Math.round((end - new Date(item.purchaseDate)) / 86400000));
+}
+// Chi phí trung bình mỗi tháng của món đã dùng hết
+function cosmeticMonthlyCost(item) {
+  const days = cosmeticDays(item);
+  if (!item.price || !isUsedUp(item) || days === null) return null;
+  return Math.round(item.price / (Math.max(1, days) / 30));
+}
+// Mua lại từ món cũ đã dùng hết: dựa vào lần trước để đoán khi nào sắp hết
+function cosmeticForecast(item) {
+  const prev = item.prevItemId ? getItem(item.prevItemId) : null;
+  if (!prev || !isUsedUp(prev) || !item.purchaseDate) return null;
+  const prevDays = cosmeticDays(prev);
+  if (prevDays === null) return null;
+  return { prevDays, due: new Date(new Date(item.purchaseDate).getTime() + prevDays * 86400000) };
+}
+// Một dòng tóm tắt việc sử dụng, dùng cho danh sách
+function usageSummary(item) {
+  if (item.category !== 'COSMETIC') return `${getUsageCount(item.id)} lần dùng`;
+  const days = cosmeticDays(item);
+  if (isUsedUp(item)) return days !== null ? `Dùng hết sau ${days} ngày` : 'Đã dùng hết';
+  const parts = [];
+  parts.push(item.purchaseDate ? `Mua ${fmtDate(item.purchaseDate)}` : 'Chưa nhập ngày mua');
+  if (days !== null && item.status !== 'DECLUTTERED') parts.push(`đang dùng ${days} ngày`);
+  return parts.join(' · ');
+}
+
+function markUsedUp(itemId, date) {
+  saveDeclutter(itemId, 'USED_UP', '', { date });
+}
+
+// Ký gửi: món đã rời tủ đồ nhưng chưa chắc bán được. Lưu như món đã xử lý
+// (status DECLUTTERED) để mọi nơi đang lọc đồ trong tủ tự bỏ qua nó, kể cả bản cũ,
+// nhưng hiện ở tab Ký gửi riêng thay vì Lưu trữ.
+// disposal = { action:'CONSIGN', date: ngày gửi, consignShop, askPrice, notes }
+const CONSIGN_LONG_DAYS = 60; // gửi lâu hơn chừng này thì nhắc cân nhắc lấy về
+function isConsigned(item) {
+  const d = getDisposal(item);
+  return !!(d && d.action === 'CONSIGN');
+}
+function getConsignedItems() {
+  return DB.items.filter(i => i.status === 'DECLUTTERED' && isConsigned(i));
+}
+function daysSince(iso) {
+  return iso ? Math.max(0, Math.floor((Date.now() - new Date(iso)) / 86400000)) : null;
+}
 
 /**
  * Thông tin xử lý của một món đã lưu trữ: { action, date, salePrice, notes }.
@@ -1517,8 +1592,9 @@ function getDisposal(item) {
   return { action: null, date: item.updatedAt || null, salePrice: null, notes: '' };
 }
 
+// Lưu trữ: đồ đã xử lý xong (bán, cho, bỏ...). Đồ đang ký gửi nằm ở tab riêng.
 function getArchivedItems() {
-  return DB.items.filter(i => i.status === 'DECLUTTERED');
+  return DB.items.filter(i => i.status === 'DECLUTTERED' && !isConsigned(i));
 }
 
 function getSaleTotal(year, month) {
@@ -1595,10 +1671,6 @@ function getDeclutterRecommendations() {
     if (item.category === 'COSMETIC') {
       const exp = getExpiryStatus(item);
       if (exp && exp.urgent) return true;
-      const count = getUsageCount(item.id);
-      const days = getDaysSinceLastUsed(item.id);
-      if (count === 0 && item.openedAt) return true;
-      if (days !== null && days > 120) return true;
     } else {
       if (isSleeping(item)) return true;
       const cpw = getCPW(item);
@@ -1650,6 +1722,12 @@ function getPurchaseRecommendation(category, attributes, price) {
       note: 'Bạn chưa có món nào tương tự trong tủ. Đây có vẻ là gap thực sự.' };
   }
 
+  if (category === 'COSMETIC') {
+    return { rec: 'WAIT', label: '⏳ Dùng hết rồi mua', cls: 'wait',
+      note: `Bạn đang có ${similar.length} sản phẩm cùng loại chưa dùng hết. Dùng hết rồi mua tiếp sẽ đỡ để quá hạn.`,
+      similar };
+  }
+
   const lowUsage = similar.filter(i => getUsageCount(i.id) < 3);
   const sleeping = similar.filter(i => isSleeping(i));
 
@@ -1681,7 +1759,7 @@ function getStats() {
   const sleeping = all.filter(i => isSleeping(i));
   const nearExpiry = cosmetic.filter(i => { const e = getExpiryStatus(i); return e && e.urgent; });
   const totalValue = all.reduce((s,i) => s + (i.price||0), 0);
-  const decluttered = DB.items.filter(i => i.status === 'DECLUTTERED').length;
+  const decluttered = getArchivedItems().length;
   return { all, clothing, cosmetic, footwear, bag, sleeping, nearExpiry, totalValue, decluttered };
 }
 
@@ -1751,6 +1829,7 @@ function saveDeclutter(itemId, action, notes, extra = {}) {
         date: extra.date || now,
         salePrice: action === 'SELL' ? (extra.salePrice || null) : null,
         notes: notes || '',
+        ...(action === 'CONSIGN' ? { consignShop: extra.consignShop || '', askPrice: extra.askPrice || null } : {}),
       },
     });
   } else {
@@ -1765,7 +1844,23 @@ function updateDisposal(itemId, patch) {
   const cur = getDisposal(item) || {};
   const next = { ...cur, ...patch };
   if (next.action !== 'SELL') next.salePrice = null;
+  if (next.action !== 'CONSIGN') { delete next.consignShop; delete next.askPrice; }
   saveItem({ id: itemId, disposal: next });
+}
+
+// Món ký gửi đã bán được: chuyển sang Bán lại, giữ lại thông tin ký gửi để đối chiếu
+function markConsignSold(itemId, salePrice, date, notes) {
+  const item = getItem(itemId);
+  if (!item) return;
+  const cur = getDisposal(item) || {};
+  DB.declutterActions.push({ id: genId(), itemId, action: 'SELL', notes: notes || '', createdAt: new Date().toISOString() });
+  saveItem({ id: itemId, status: 'DECLUTTERED', disposal: {
+    action: 'SELL',
+    date: date || new Date().toISOString(),
+    salePrice: salePrice || null,
+    notes: notes || cur.notes || '',
+    consign: { shop: cur.consignShop || '', date: cur.date || null, askPrice: cur.askPrice || null },
+  } });
 }
 
 // Đưa món từ Lưu trữ về lại tủ đồ (lỡ bấm nhầm)
@@ -1804,6 +1899,7 @@ let invTab = 'ALL';
 let declutterTab = 'ALL';
 let invFilter = '';
 let archiveFilter = ''; // lọc trong tab Lưu trữ theo hình thức xử lý
+let invQuery = '';      // chữ đang tìm ở Tủ đồ (đã bỏ dấu)
 
 function navigate(page, params={}) {
   currentPage = page;
@@ -1823,13 +1919,38 @@ function goToCategory(cat, archiveAction) {
   invTab = cat;
   invFilter = '';
   archiveFilter = archiveAction || '';
+  setInvQuery('');
   navigate('inventory');
+}
+
+function setInvQuery(raw) {
+  const el = document.getElementById('inv-search');
+  if (el && el.value !== raw) el.value = raw;
+  invQuery = normText(raw);
+  const wrap = document.getElementById('inv-search-wrap');
+  if (wrap) wrap.classList.toggle('has-q', !!raw);
+}
+function onInvSearch() {
+  setInvQuery(document.getElementById('inv-search').value);
+  renderInventory();
+}
+function clearInvSearch() {
+  setInvQuery('');
+  renderInventory();
+  document.getElementById('inv-search').focus();
+}
+function noMatchHtml() {
+  return `<div class="empty"><div class="empty-icon">🔍</div>
+    <h3>Không tìm thấy món nào</h3>
+    <p>Thử gõ ít chữ hơn, hoặc tìm ở tab khác.</p>
+    <button class="btn btn-secondary" style="margin-top:12px" onclick="clearInvSearch()">Xoá ô tìm</button>
+  </div>`;
 }
 
 function renderPage(page, params) {
   if (page === 'dashboard') renderDashboard();
   else if (page === 'inventory') renderInventory();
-  else if (page === 'add') renderAddItem(params.editId || null);
+  else if (page === 'add') renderAddItem(params.editId || null, params.repurchaseOf || null);
   else if (page === 'detail') renderDetail(params.id);
   else if (page === 'check') renderCheck();
   else if (page === 'declutter') renderDeclutter();
@@ -2000,6 +2121,21 @@ function escHtml(s) {
   return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
+// Tìm không cần gõ dấu: "ao so mi" vẫn ra "Áo sơ mi"
+function normText(s) {
+  return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd').replace(/Đ/g, 'D').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+function itemSearchKey(item) {
+  return normText([item.name, item.brand, item.itemCode, item.color, item.notes].filter(Boolean).join(' '));
+}
+// q đã qua normText. Gõ nhiều từ thì món phải chứa đủ các từ, không cần đúng thứ tự.
+function matchesQuery(item, q) {
+  if (!q) return true;
+  const key = itemSearchKey(item);
+  return q.split(' ').every(w => key.includes(w));
+}
+
 function showToast(msg, duration=2200) {
   const t = document.getElementById('toast');
   t.textContent = msg;
@@ -2096,11 +2232,25 @@ function renderDashboard() {
       <div style="font-size:12px;margin-top:6px;color:${overBudget?'var(--danger)':'var(--text-muted)'}">
         ${overBudget?`Đã vượt ${formatCurrency(-remaining)}`:`Còn lại ${formatCurrency(remaining)}`}
       </div>
-      ${saleThisMonth ? `<div style="font-size:12px;margin-top:4px;color:var(--success)">Thu về từ thanh lý tháng này: ${formatCurrency(saleThisMonth)}</div>` : ''}
+      ${saleThisMonth ? `<div style="font-size:12px;margin-top:4px;color:var(--success)">Thu về từ thanh lý tháng này: ${formatCurrency(saleThisMonth)} · Chi ròng: ${spent > saleThisMonth ? formatCurrency(spent - saleThisMonth) : '0đ'}</div>` : ''}
     </div>`;
   } else {
     html += `<div style="margin-bottom:14px">
       <button class="btn btn-ghost btn-full" onclick="editBudget()">💰 Đặt ngân sách tháng</button>
+    </div>`;
+  }
+
+  const consigned = getConsignedItems();
+  if (consigned.length) {
+    const longest = Math.max(...consigned.map(i => daysSince((getDisposal(i) || {}).date) || 0));
+    html += `<div class="stat-card clickable" style="margin-bottom:14px;display:flex;align-items:center;gap:12px" onclick="goToCategory('CONSIGN')">
+      <div class="stat-icon-circle" style="background:var(--warning-light);margin-bottom:0">🏷️</div>
+      <div style="flex:1">
+        <div style="font-size:13px;color:var(--text-muted)">Đang ký gửi</div>
+        <div style="font-size:18px;font-weight:800">${consigned.length} món</div>
+        ${longest >= CONSIGN_LONG_DAYS ? `<div style="font-size:12px;color:var(--warning)">Có món đã gửi ${longest} ngày</div>` : ''}
+      </div>
+      <span style="color:var(--text-light)">›</span>
     </div>`;
   }
 
@@ -2110,6 +2260,7 @@ function renderDashboard() {
       <div style="flex:1">
         <div style="font-size:13px;color:var(--text-muted)">Thu về từ thanh lý</div>
         <div style="font-size:18px;font-weight:800;color:var(--success)">${formatCurrency(saleTotal)}</div>
+        ${saleThisMonth ? `<div style="font-size:12px;color:var(--text-muted)">Tháng này: ${formatCurrency(saleThisMonth)}</div>` : ''}
       </div>
       <span style="color:var(--text-light)">›</span>
     </div>`;
@@ -2132,7 +2283,7 @@ function renderDashboard() {
   }
 
   // Đồ thường xuyên dùng
-  const freqItems = getItems({}).filter(i=>i.status==='ACTIVE' && getUsageCount(i.id)>0)
+  const freqItems = getItems({}).filter(i=>i.status==='ACTIVE' && i.category!=='COSMETIC' && getUsageCount(i.id)>0)
     .map(i=>{
       const count=getUsageCount(i.id);
       const weeks=i.purchaseDate?Math.max(1,Math.floor((Date.now()-new Date(i.purchaseDate))/604800000)):1;
@@ -2173,8 +2324,6 @@ function renderDashboard() {
         const exp2 = getExpiryStatus(item);
         if (exp2 && exp2.days < 0) reason = `<span class="badge badge-danger">Đã hết hạn</span>`;
         else if (exp2 && exp2.urgent) reason = `<span class="badge badge-warning">⏰ ${exp2.label}</span>`;
-        else if (getUsageCount(item.id) === 0) reason = `<span class="badge badge-muted">Chưa dùng lần nào</span>`;
-        else reason = `<span class="badge badge-warning">Ít dùng</span>`;
       } else {
         const days2 = getDaysSinceLastUsed(item.id);
         const cpw2 = getCPW(item);
@@ -2263,7 +2412,11 @@ const IDENTITY_FILTERS = ['work','casual','date','gym','formal','travel'];
 function renderInventory() {
   // Tabs
   const archivedCount = getArchivedItems().length;
-  const tabs = [...INV_TABS, { id:'ARCHIVE', label:`📦 Lưu trữ${archivedCount ? ' (' + archivedCount + ')' : ''}` }];
+  const consignCount = getConsignedItems().length;
+  const tabs = [...INV_TABS];
+  // Tab Ký gửi chỉ hiện khi đang có đồ ký gửi (hoặc đang mở)
+  if (consignCount || invTab === 'CONSIGN') tabs.push({ id:'CONSIGN', label:`🏷️ Ký gửi${consignCount ? ' (' + consignCount + ')' : ''}` });
+  tabs.push({ id:'ARCHIVE', label:`📦 Lưu trữ${archivedCount ? ' (' + archivedCount + ')' : ''}` });
   const tabHtml = tabs.map(t =>
     `<button class="tab-btn${invTab===t.id?' active':''}" onclick="setInvTab('${t.id}')">${t.label}</button>`
   ).join('');
@@ -2273,6 +2426,7 @@ function renderInventory() {
   if (activeTab) activeTab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 
   if (invTab === 'ARCHIVE') { renderArchive(); return; }
+  if (invTab === 'CONSIGN') { renderConsign(); return; }
 
   // Filters
   const filterHtml = `<button class="chip chip-sm${invFilter===''?' selected':''}" onclick="setInvFilter('')">Tất cả</button>` +
@@ -2284,7 +2438,19 @@ function renderInventory() {
   // Items
   let items = getItems(invTab==='ALL' ? {} : {category: invTab});
   if (invFilter) items = items.filter(i => (i.identityTags||[]).includes(invFilter)||(i.tags||[]).includes(invFilter));
+  const totalBeforeSearch = items.length;
+  if (invQuery) items = items.filter(i => matchesQuery(i, invQuery));
 
+  if (invTab === 'COSMETIC') {
+    // Mỹ phẩm: món sắp hết hạn lên đầu, món chưa nhập hạn xuống cuối
+    items.sort((a, b) => {
+      const ea = getExpiryDate(a), eb = getExpiryDate(b);
+      if (!ea && !eb) return (b.purchaseDate || '').localeCompare(a.purchaseDate || '');
+      if (!ea) return 1;
+      if (!eb) return -1;
+      return ea - eb;
+    });
+  } else {
   // Sort: sleeping items last, recently used first
   items.sort((a,b) => {
     const la = getLastUsed(a.id);
@@ -2294,9 +2460,12 @@ function renderInventory() {
     if (!lb) return -1;
     return new Date(lb) - new Date(la);
   });
+  }
 
   let html = '';
-  if (items.length === 0) {
+  if (items.length === 0 && invQuery && totalBeforeSearch) {
+    html = noMatchHtml();
+  } else if (items.length === 0) {
     html = `<div class="empty">
       <div class="empty-icon">${invTab==='COSMETIC'?'💄':invTab==='FOOTWEAR'?'👟':invTab==='BAG'?'👜':'👗'}</div>
       <h3>Tủ đồ trống</h3>
@@ -2315,11 +2484,12 @@ function renderInventory() {
       let badges = `<span class="badge ${CAT_BADGE[item.category]}">${CAT_LABELS[item.category]}</span>`;
       if (sleeping) badges += `<span class="badge badge-warning">😴 Ít dùng</span>`;
       if (exp && exp.urgent) badges += `<span class="badge badge-danger">⏰ ${exp.label}</span>`;
+      else if (exp && item.category === 'COSMETIC') badges += `<span class="badge badge-muted">HSD ${fmtDate(getExpiryDate(item))}</span>`;
       if (cpw) badges += `<span class="badge badge-muted">CPW ${formatCurrency(cpw)}</span>`;
 
       const codeLabel = item.itemCode ? `[${item.itemCode}] ` : '';
       const meta = item.category==='COSMETIC'
-        ? `${codeLabel}${count} lần dùng${exp?' · '+exp.label:''}`
+        ? `${codeLabel}${usageSummary(item)}`
         : `${codeLabel}${count} lần · ${days===null?'Chưa dùng':fmtDaysAgo(getLastUsed(item.id))}`;
 
       html += `<div class="item-card" onclick="navigate('detail',{id:'${item.id}'})">
@@ -2334,6 +2504,13 @@ function renderInventory() {
     html += `</div>`;
   }
 
+  if (invTab === 'COSMETIC') {
+    const usedUp = getArchivedItems().filter(isUsedUp).length;
+    if (usedUp) html += `<div class="info-box" style="margin-top:14px;cursor:pointer" onclick="goToCategory('ARCHIVE','USED_UP')">
+      ✅ Đã dùng hết <strong>${usedUp} món</strong>. Xem trong Lưu trữ →
+    </div>`;
+  }
+
   document.getElementById('inventory-content').innerHTML = html;
 }
 
@@ -2344,12 +2521,59 @@ function setArchiveFilter(f) { archiveFilter = f; renderInventory(); }
 // CPW hiển thị cho món đã bán: hoà vốn/lời thì nói rõ thay vì hiện con số 0
 function cpwText(item) {
   const d = getDisposal(item);
+  if (item.category === 'COSMETIC') {
+    const m = cosmeticMonthlyCost(item);
+    return m ? `≈ ${formatCurrency(m)}/tháng` : null;
+  }
   if (!item.price) return null;
   if (d && d.action === 'SELL' && d.salePrice) {
     if (d.salePrice > item.price) return `Lời ${formatCurrency(d.salePrice - item.price)}`;
     if (d.salePrice === item.price) return 'Hoà vốn';
   }
   return 'CPW ' + formatCurrency(getCPW(item));
+}
+
+// Tab Ký gửi: đồ đang gửi bán, gửi lâu nhất nằm trên để dễ nhớ mà hỏi shop
+function renderConsign() {
+  document.getElementById('inv-filters').innerHTML = '';
+  const allConsigned = getConsignedItems();
+  const items = allConsigned.filter(i => matchesQuery(i, invQuery)).sort((a, b) =>
+    ((getDisposal(a) || {}).date || '').localeCompare((getDisposal(b) || {}).date || ''));
+  if (!items.length && allConsigned.length) {
+    document.getElementById('inventory-content').innerHTML = noMatchHtml();
+    return;
+  }
+  if (!items.length) {
+    document.getElementById('inventory-content').innerHTML = `<div class="empty">
+      <div class="empty-icon">🏷️</div>
+      <h3>Chưa có món nào đang ký gửi</h3>
+      <p>Mở một món trong tủ đồ, bấm "Bán / Cho / Bỏ" rồi chọn Ký gửi.</p>
+    </div>`;
+    return;
+  }
+  const askSum = items.reduce((s, i) => s + ((getDisposal(i) || {}).askPrice || 0), 0);
+  let html = `<p style="font-size:13px;color:var(--text-muted);margin-bottom:12px">
+    ${items.length} món đang ký gửi${askSum ? ` · Tổng giá ký gửi ${formatCurrency(askSum)}` : ''}
+  </p><div class="gap-8">`;
+  items.forEach(item => {
+    const d = getDisposal(item) || {};
+    const days = daysSince(d.date);
+    const long = days !== null && days >= CONSIGN_LONG_DAYS;
+    let badges = `<span class="badge ${long ? 'badge-warning' : 'badge-archive'}">🏷️ ${days !== null ? days + ' ngày' : 'Đang ký gửi'}</span>`;
+    if (d.askPrice) badges += `<span class="badge badge-muted">Giá ${formatCurrency(d.askPrice)}</span>`;
+    const codeLabel = item.itemCode ? `[${item.itemCode}] ` : '';
+    html += `<div class="item-card" onclick="navigate('detail',{id:'${item.id}'})">
+      <div class="item-thumb">${thumbInner(item)}</div>
+      <div class="item-info">
+        <div class="item-name">${escHtml(item.name)}</div>
+        <div class="item-meta">${codeLabel}${d.consignShop ? escHtml(d.consignShop) : 'Chưa ghi nơi gửi'}${d.date ? ' · gửi ' + fmtDate(d.date) : ''}</div>
+        <div class="item-badges">${badges}</div>
+      </div>
+      <button class="btn btn-sm btn-secondary" onclick="event.stopPropagation();showConsignSoldForm('${item.id}')">Đã bán</button>
+    </div>`;
+  });
+  html += `</div>`;
+  document.getElementById('inventory-content').innerHTML = html;
 }
 
 // Tab Lưu trữ: đồ đã bán / cho / bỏ, mới xử lý nằm trên
@@ -2370,6 +2594,7 @@ function renderArchive() {
 
   let items = all;
   if (archiveFilter) items = items.filter(i => ((getDisposal(i) || {}).action || 'OTHER') === archiveFilter);
+  if (invQuery) items = items.filter(i => matchesQuery(i, invQuery));
   items = items.slice().sort((a, b) =>
     ((getDisposal(b) || {}).date || '').localeCompare((getDisposal(a) || {}).date || ''));
 
@@ -2390,7 +2615,6 @@ function renderArchive() {
     </p><div class="gap-8">`;
     items.forEach(item => {
       const d = getDisposal(item) || {};
-      const count = getUsageCount(item.id);
       const cpw = cpwText(item);
       let badges = `<span class="badge badge-archive">${d.action ? DISPOSAL_ICONS[d.action] + ' ' + DISPOSAL_LABELS[d.action] : 'Đã xử lý'}</span>`;
       if (d.action === 'SELL' && d.salePrice) badges += `<span class="badge badge-success">Thu về ${formatCurrency(d.salePrice)}</span>`;
@@ -2400,13 +2624,13 @@ function renderArchive() {
         <div class="item-thumb">${thumbInner(item)}</div>
         <div class="item-info">
           <div class="item-name">${escHtml(item.name)}</div>
-          <div class="item-meta">${codeLabel}${count} lần dùng${d.date ? ' · ' + fmtDate(d.date) : ''}</div>
+          <div class="item-meta">${codeLabel}${usageSummary(item)}${d.date && d.action !== 'USED_UP' ? ' · ' + fmtDate(d.date) : ''}</div>
           <div class="item-badges">${badges}</div>
         </div>
       </div>`;
     });
     html += `</div>`;
-    if (!items.length) html = `<div class="empty"><p>Không có món nào khớp bộ lọc.</p></div>`;
+    if (!items.length) html = invQuery ? noMatchHtml() : `<div class="empty"><p>Không có món nào khớp bộ lọc.</p></div>`;
   }
   document.getElementById('inventory-content').innerHTML = html;
 }
@@ -2417,12 +2641,14 @@ function renderArchive() {
 
 let addCategory = '';
 let editingItem = null;
+let prefillItem = null; // mua lại: lấy sẵn thông tin từ món cũ đã dùng hết
 
-function renderAddItem(editId) {
+function renderAddItem(editId, repurchaseOf) {
   _pendingImage = null;
   editingItem = editId ? getItem(editId) : null;
-  addCategory = editingItem ? editingItem.category : '';
-  document.getElementById('add-title').textContent = editingItem ? 'Chỉnh sửa' : 'Thêm đồ mới';
+  prefillItem = !editingItem && repurchaseOf ? getItem(repurchaseOf) || null : null;
+  addCategory = editingItem ? editingItem.category : (prefillItem ? prefillItem.category : '');
+  document.getElementById('add-title').textContent = editingItem ? 'Chỉnh sửa' : (prefillItem ? 'Mua lại' : 'Thêm đồ mới');
 
   const html = `
   <form id="add-form" onsubmit="submitItem(event)">
@@ -2469,8 +2695,14 @@ function selectCat(cat, el) {
 
 function renderAddFields() {
   const it = editingItem;
-  const v = (key, fallback='') => it ? (it[key]??fallback) : fallback;
-  const vArr = (key) => it ? (it[key]||[]) : [];
+  const today = new Date().toISOString();
+  // Mua lại: giữ tên, hãng, giá, loại, ảnh; ngày mua là hôm nay, hạn dùng nhập mới
+  const pre = !it && prefillItem ? { ...prefillItem, purchaseDate: today, expiryDate: '', notes: '' } : null;
+  // Mỹ phẩm mới: ngày mua mặc định hôm nay, vì thời gian dùng tính từ ngày mua
+  const src = it || pre || (addCategory === 'COSMETIC' ? { purchaseDate: today } : null);
+  const v = (key, fallback='') => src ? (src[key]??fallback) : fallback;
+  const vArr = (key) => src ? (src[key]||[]) : [];
+  const isCos = addCategory === 'COSMETIC';
 
   const seasonOpts = ['spring','summer','fall','winter'];
   const seasonLabels = {spring:'Xuân',summer:'Hè',fall:'Thu',winter:'Đông'};
@@ -2497,11 +2729,11 @@ function renderAddFields() {
     <label class="form-label">Ngày mua <span class="opt">tùy chọn</span></label>
     <input class="form-input" id="f-purchaseDate" type="date" value="${v('purchaseDate','')?.split('T')[0]||''}">
   </div>
-  <div class="form-group">
+  ${isCos ? '' : `<div class="form-group">
     <label class="form-label">Đã dùng bao nhiêu lần rồi? <span class="opt">tùy chọn</span></label>
     <input class="form-input" id="f-manualUsageCount" type="number" min="0" placeholder="0" value="${v('manualUsageCount','')}">
     <div class="form-hint">Nhập nhanh nếu món này bạn đã dùng nhiều lần trước khi thêm vào app — khỏi cần bấm "Ghi hôm nay" từng lần cho đủ số. Ngày dùng hàng ngày vẫn ghi lại như bình thường ở nút "+ Ghi hôm nay".</div>
-  </div>
+  </div>`}
 `;
   const existingImg = (v('imageUrls',[])||[])[0]||'';
   f += `
@@ -2567,42 +2799,30 @@ function renderAddFields() {
   }
 
   if (addCategory === 'COSMETIC') {
-    const stepOpts = ['cleanser','toner','serum','moisturizer','sunscreen','eye-cream','mask','makeup','hair-body'];
-    const stepLabels = {cleanser:'Tẩy trang/Rửa mặt',toner:'Toner',serum:'Serum',moisturizer:'Dưỡng ẩm',
-      sunscreen:'Chống nắng','eye-cream':'Mắt',mask:'Mặt nạ',makeup:'Makeup','hair-body':'Tóc/Body'};
-    const skinTypes = ['oily','dry','combination','sensitive','normal'];
-    const skinLabels = {oily:'Da dầu',dry:'Da khô',combination:'Da hỗn hợp',sensitive:'Da nhạy cảm',normal:'Da thường'};
+    const stepOpts = Object.keys(COSMETIC_STEP_LABELS);
+    const stepLabels = COSMETIC_STEP_LABELS;
+    // Món cũ nhập theo "ngày mở + PAO" thì hiện sẵn ngày hết hạn đã tính
+    const expVal = (v('expiryDate','') || '').split('T')[0] ||
+      (it && getExpiryDate(it) ? getExpiryDate(it).toISOString().slice(0, 10) : '');
+    const used = it && isUsedUp(it) ? getDisposal(it) : null;
 
     f += `
     <div class="divider"></div>
     <div class="form-group">
-      <label class="form-label">Bước trong routine</label>
+      <label class="form-label">Hạn sử dụng <span class="opt">tùy chọn</span></label>
+      <input class="form-input" id="f-expiryDate" type="date" value="${expVal}">
+      <div class="form-hint">Ngày in trên bao bì (EXP). App sẽ nhắc khi còn dưới 30 ngày.</div>
+    </div>
+    ${used ? `<div class="form-group">
+      <label class="form-label">Ngày dùng hết</label>
+      <input class="form-input" id="f-usedUpDate" type="date" value="${(used.date || '').slice(0, 10)}">
+    </div>` : ''}
+    <div class="form-group">
+      <label class="form-label">Loại sản phẩm <span class="opt">tùy chọn</span></label>
       <div class="chip-group" id="chips-cosmeticStep">
         ${stepOpts.map(s => `<div class="chip chip-sm${v('cosmeticStep')===s?' selected':''}" data-val="${s}" onclick="toggleChipSingle('chips-cosmeticStep','f-cosmeticStep',this)">${stepLabels[s]}</div>`).join('')}
       </div>
       <input type="hidden" id="f-cosmeticStep" value="${v('cosmeticStep')}">
-    </div>
-    <div class="form-group">
-      <label class="form-label">Loại da phù hợp <span class="opt">tùy chọn</span></label>
-      <div class="chip-group" id="chips-skinType">
-        ${skinTypes.map(s => `<div class="chip chip-sm${v('skinType')===s?' selected':''}" data-val="${s}" onclick="toggleChipSingle('chips-skinType','f-skinType',this)">${skinLabels[s]}</div>`).join('')}
-      </div>
-      <input type="hidden" id="f-skinType" value="${v('skinType')}">
-    </div>
-    <div class="form-row">
-      <div class="form-group">
-        <label class="form-label">Ngày mở <span class="opt">tùy chọn</span></label>
-        <input class="form-input" id="f-openedAt" type="date" value="${v('openedAt','')?.split('T')[0]||''}">
-      </div>
-      <div class="form-group">
-        <label class="form-label">Hạn sau mở (ngày) <span class="opt">PAO</span></label>
-        <input class="form-input" id="f-shelfLifeDays" type="number" placeholder="180" value="${v('shelfLifeDays','')}">
-        <div class="form-hint">Số trên nắp sản phẩm (vd: 12M = 365)</div>
-      </div>
-    </div>
-    <div class="form-group">
-      <label class="form-label">Hạn sử dụng cố định <span class="opt">tùy chọn</span></label>
-      <input class="form-input" id="f-expiryDate" type="date" value="${v('expiryDate','')?.split('T')[0]||''}">
     </div>`;
   }
 
@@ -2672,16 +2892,16 @@ function renderAddFields() {
     </div>`;
   }
 
-  // Identity tags (all categories)
+  // Identity tags (quần áo, giày, túi; mỹ phẩm không cần)
   f += `
   <div class="divider"></div>
-  <div class="form-group">
+  ${isCos ? '' : `<div class="form-group">
     <label class="form-label">Gắn với vai trò / dịp <span class="opt">tùy chọn</span></label>
     <div class="chip-group" id="chips-identity">
       ${identityOpts.map(t => `<div class="chip chip-sm${vArr('identityTags').includes(t)?' selected':''}" data-val="${t}" onclick="toggleChipMulti(this,'f-identityTags')">${t}</div>`).join('')}
     </div>
     <input type="hidden" id="f-identityTags" value="${vArr('identityTags').join(',')}">
-  </div>
+  </div>`}
   <div class="form-group">
     <label class="form-label">Ghi chú <span class="opt">tùy chọn</span></label>
     <textarea class="form-textarea" id="f-notes" placeholder="Câu chuyện, lý do mua, cảm nhận...">${escHtml(v('notes'))}</textarea>
@@ -2732,10 +2952,12 @@ function submitItem(e) {
     price: parseFloat(gv('f-price')) || null,
     purchaseDate: gv('f-purchaseDate') ? new Date(gv('f-purchaseDate')).toISOString() : null,
     manualUsageCount: parseInt(gv('f-manualUsageCount')) || 0,
-    imageUrls: _pendingImage ? [_pendingImage] : (editingItem&&editingItem.imageUrls ? editingItem.imageUrls : []),
+    imageUrls: _pendingImage ? [_pendingImage] : (editingItem&&editingItem.imageUrls ? editingItem.imageUrls :
+      (prefillItem && prefillItem.imageUrls ? prefillItem.imageUrls.slice() : [])),
     notes: gv('f-notes'),
     identityTags: gv('f-identityTags').split(',').filter(Boolean),
-    tags: [],
+    // Giữ nguyên tags đang có khi sửa (form không có ô nhập tags)
+    tags: editingItem ? (editingItem.tags || []) : [],
   };
 
   if (addCategory === 'CLOTHING') {
@@ -2748,13 +2970,17 @@ function submitItem(e) {
       occasion: gv('f-occasion'),
     });
   } else if (addCategory === 'COSMETIC') {
+    // Form mỹ phẩm không còn các ô số lần dùng, vai trò, loại da, ngày mở, PAO:
+    // không gửi các trường đó để dữ liệu cũ của chúng giữ nguyên.
+    delete base.manualUsageCount;
+    delete base.identityTags;
     Object.assign(base, {
       cosmeticStep: gv('f-cosmeticStep'),
-      skinType: gv('f-skinType'),
-      openedAt: gv('f-openedAt') ? new Date(gv('f-openedAt')).toISOString() : null,
-      shelfLifeDays: parseInt(gv('f-shelfLifeDays')) || null,
       expiryDate: gv('f-expiryDate') ? new Date(gv('f-expiryDate')).toISOString() : null,
     });
+    // Xoá trống ô hạn sử dụng của món cũ nhập theo PAO thì coi như bỏ hạn
+    if (!base.expiryDate && editingItem && editingItem.shelfLifeDays) base.shelfLifeDays = null;
+    if (!editingItem && prefillItem) base.prevItemId = prefillItem.id;
   } else if (addCategory === 'FOOTWEAR') {
     Object.assign(base, {
       footwearType: gv('f-footwearType'),
@@ -2772,11 +2998,17 @@ function submitItem(e) {
   }
 
   if (editingItem) base.id = editingItem.id;
+  // Sửa ngày dùng hết của mỹ phẩm đã dùng hết
+  const usedUpInput = document.getElementById('f-usedUpDate');
+  if (editingItem && usedUpInput && usedUpInput.value && isUsedUp(editingItem)) {
+    base.disposal = { ...getDisposal(editingItem), date: new Date(usedUpInput.value + 'T12:00:00').toISOString() };
+  }
   saveItem(base);
   _pendingImage = null;
   showToast(editingItem ? '✓ Đã cập nhật!' : '✓ Đã thêm vào tủ đồ!');
   setTimeout(migrateImages, 1500);
-  navigate('inventory');
+  if (editingItem) navigate('detail', { id: editingItem.id });
+  else navigate('inventory');
 }
 
 function confirmDelete(id) {
@@ -2806,13 +3038,31 @@ function renderDetail(id) {
   const archived = item.status === 'DECLUTTERED';
   const disposal = getDisposal(item);
   const sold = archived && disposal && disposal.action === 'SELL' && disposal.salePrice;
+  const consigned = archived && disposal && disposal.action === 'CONSIGN';
   const sleeping = !archived && isSleeping(item);
+  const isCos = item.category === 'COSMETIC';
+  const usedUp = isCos && isUsedUp(item);
 
   // Hero
   let heroHtml = `<div class="item-hero">${thumbInner(item)}</div>`;
 
   // Stats bar
   let statsHtml = `<div style="display:flex;gap:10px;padding:14px 16px;background:var(--surface);border-bottom:1px solid var(--border)">`;
+  const stat = (val, label, style='font-size:22px;font-weight:800') =>
+    `<div style="flex:1;text-align:center"><div style="${style}">${val}</div><div style="font-size:11px;color:var(--text-muted)">${label}</div></div>`;
+  if (isCos) {
+    // Mỹ phẩm: thời gian dùng + hạn sử dụng, không đếm lượt
+    const cdays = cosmeticDays(item);
+    statsHtml += stat(cdays !== null ? cdays + ' ngày' : '–', usedUp ? 'Dùng hết sau' : archived ? 'Đã dùng' : 'Đang dùng', 'font-size:20px;font-weight:800');
+    if (usedUp) {
+      const m = cosmeticMonthlyCost(item);
+      statsHtml += stat(m ? formatCurrency(m) : '–', 'Chi phí/tháng', 'font-size:18px;font-weight:800');
+    } else if (exp && !archived) {
+      statsHtml += stat(exp.label, 'Hạn dùng', 'font-size:16px;font-weight:700').replace('<div style="font-size:16px', `<div class="${exp.cls}" style="font-size:16px`);
+    }
+    const fc = !archived && cosmeticForecast(item);
+    if (fc) statsHtml += stat(fmtDate(fc.due), 'Dự kiến hết', 'font-size:15px;font-weight:700');
+  } else {
   statsHtml += `<div style="flex:1;text-align:center">
     <div style="font-size:22px;font-weight:800">${count}</div>
     <div style="font-size:11px;color:var(--text-muted)">Lần dùng</div>
@@ -2847,17 +3097,44 @@ function renderDetail(id) {
       <div style="font-size:11px;color:var(--text-muted)">Dùng gần nhất</div>
     </div>`;
   }
+  }
   statsHtml += `</div>`;
 
   // Alerts
   let alertsHtml = '';
-  if (archived) {
+  if (archived && consigned) {
     const d = disposal || {};
+    const days = daysSince(d.date);
+    const long = days !== null && days >= CONSIGN_LONG_DAYS;
+    alertsHtml += `<div class="archive-box" style="${long ? 'background:var(--warning-light)' : ''}">
+      <div style="font-weight:700;margin-bottom:4px">🏷️ Đang ký gửi${days !== null ? ` · ${days} ngày` : ''}</div>
+      <div style="font-size:13px;color:var(--text-muted);line-height:1.7">
+        ${d.consignShop ? `Gửi tại: <strong style="color:var(--text)">${escHtml(d.consignShop)}</strong><br>` : ''}
+        ${d.date ? `Ngày gửi: ${fmtDate(d.date)}<br>` : ''}
+        Giá ký gửi: <strong style="color:var(--text)">${d.askPrice ? formatCurrency(d.askPrice) : 'chưa nhập'}</strong>
+        ${d.notes ? `<br>Ghi chú: ${escHtml(d.notes)}` : ''}
+        ${long ? `<br><span style="color:var(--warning)">Đã gửi khá lâu. Cân nhắc hạ giá hoặc lấy về.</span>` : ''}
+      </div>
+    </div>`;
+  } else if (usedUp) {
+    const d = disposal || {};
+    const cdays = cosmeticDays(item);
+    alertsHtml += `<div class="archive-box">
+      <div style="font-weight:700;margin-bottom:4px">✅ Đã dùng hết</div>
+      <div style="font-size:13px;color:var(--text-muted);line-height:1.7">
+        ${item.purchaseDate ? `Mua ${fmtDate(item.purchaseDate)} → ` : ''}hết ${fmtDate(d.date)}${cdays !== null ? ` · <strong style="color:var(--text)">${cdays} ngày</strong>` : ''}
+        ${d.notes ? `<br>Ghi chú: ${escHtml(d.notes)}` : ''}
+      </div>
+    </div>`;
+  } else if (archived) {
+    const d = disposal || {};
+    const c = d.consign;
     alertsHtml += `<div class="archive-box">
       <div style="font-weight:700;margin-bottom:4px">📦 Đã chuyển vào Lưu trữ</div>
       <div style="font-size:13px;color:var(--text-muted);line-height:1.7">
         ${d.action ? DISPOSAL_ICONS[d.action] + ' ' + DISPOSAL_LABELS[d.action] : 'Đã xử lý'}${d.date ? ' · ' + fmtDate(d.date) : ''}
         ${d.action === 'SELL' ? `<br>Giá thanh lý: <strong style="color:var(--text)">${d.salePrice ? formatCurrency(d.salePrice) : 'chưa nhập'}</strong>` : ''}
+        ${c && (c.shop || c.date) ? `<br>Bán qua ký gửi${c.shop ? ` tại ${escHtml(c.shop)}` : ''}${c.date ? `, gửi từ ${fmtDate(c.date)}` : ''}${c.askPrice ? `, giá ký gửi ${formatCurrency(c.askPrice)}` : ''}` : ''}
         ${d.notes ? `<br>Ghi chú: ${escHtml(d.notes)}` : ''}
       </div>
     </div>`;
@@ -2894,13 +3171,14 @@ function renderDetail(id) {
       ['Dịp', fmt(item.occasion)],
     );
   } else if (item.category === 'COSMETIC') {
+    const expDate = getExpiryDate(item);
     fields.push(
-      ['Bước routine', fmt(item.cosmeticStep)],
-      ['Loại da', fmt(item.skinType)],
-      ['Ngày mở', fmtDate(item.openedAt)],
-      ['PAO', item.shelfLifeDays ? item.shelfLifeDays + ' ngày' : '–'],
-      ['Hết hạn', exp ? `<span class="${exp.cls}">${exp.label}</span>` : fmtDate(item.expiryDate)],
+      ['Loại', fmt(COSMETIC_STEP_LABELS[item.cosmeticStep] || item.cosmeticStep)],
+      ['Hạn sử dụng', expDate ? `${fmtDate(expDate)}${exp && !archived ? ` · <span class="${exp.cls}">${exp.label}</span>` : ''}` : '–'],
+      usedUp ? ['Ngày dùng hết', fmtDate((disposal || {}).date)] : null,
     );
+    const fc = cosmeticForecast(item);
+    if (fc) fields.push(['Lần mua trước', `Dùng hết sau ${fc.prevDays} ngày`]);
   } else if (item.category === 'FOOTWEAR') {
     const stars = item.comfortRating ? '⭐'.repeat(item.comfortRating) : '–';
     fields.push(
@@ -2927,14 +3205,14 @@ function renderDetail(id) {
     ${fields.filter(Boolean).map(([k,v2]) => `<div class="detail-row"><span class="detail-key">${k}</span><span class="detail-val">${v2}</span></div>`).join('')}
   </div>`;
 
-  if (item.manualUsageCount) {
+  if (item.manualUsageCount && !isCos) {
     detailHtml += `<div class="detail-section" style="padding-top:0">
       <div style="font-size:12px;color:var(--text-muted)">+ ${item.manualUsageCount} lần đã nhập tay lúc thêm đồ (không có ngày cụ thể)</div>
     </div>`;
   }
 
-  // Usage history
-  if (logs.length > 0) {
+  // Usage history (mỹ phẩm không theo dõi từng lượt)
+  if (logs.length > 0 && !isCos) {
     detailHtml += `<div class="detail-section" style="padding-top:8px">
       <div class="section-hd"><span class="section-title">Lịch sử dùng</span></div>
       <div class="gap-8">
@@ -2947,7 +3225,40 @@ function renderDetail(id) {
   }
 
   // Actions
-  if (archived) {
+  if (usedUp) {
+    detailHtml += `<div class="detail-section">
+      <button class="btn btn-primary btn-full" style="margin-bottom:8px" onclick="navigate('add',{repurchaseOf:'${id}'})">
+        🔁 Mua lại sản phẩm này
+      </button>
+      <button class="btn btn-secondary btn-full" style="margin-bottom:8px" onclick="showDisposalForm('${id}')">
+        ✎ Sửa ngày dùng hết
+      </button>
+      <button class="btn btn-ghost btn-full" onclick="confirmRestore('${id}')">
+        ↩ Chưa hết, đưa lại tủ đồ
+      </button>
+    </div>`;
+  } else if (isCos && !archived) {
+    detailHtml += `<div class="detail-section">
+      <button class="btn btn-secondary btn-full" style="margin-bottom:8px" onclick="showUsedUpForm('${id}')">
+        ✅ Đã dùng hết
+      </button>
+      <button class="btn btn-ghost btn-full" onclick="showDeclutterModal('${id}')">
+        🌿 Bán / Cho / Bỏ món này
+      </button>
+    </div>`;
+  } else if (consigned) {
+    detailHtml += `<div class="detail-section">
+      <button class="btn btn-primary btn-full" style="margin-bottom:8px" onclick="showConsignSoldForm('${id}')">
+        💰 Đã bán được
+      </button>
+      <button class="btn btn-secondary btn-full" style="margin-bottom:8px" onclick="confirmConsignReturn('${id}')">
+        ↩ Lấy về tủ đồ
+      </button>
+      <button class="btn btn-ghost btn-full" onclick="showDisposalForm('${id}')">
+        ✎ Sửa thông tin ký gửi
+      </button>
+    </div>`;
+  } else if (archived) {
     detailHtml += `<div class="detail-section">
       <button class="btn btn-secondary btn-full" style="margin-bottom:8px" onclick="showDisposalForm('${id}')">
         ✎ Sửa thông tin thanh lý
@@ -3001,7 +3312,8 @@ let logGroup = 'ALL';
 
 function renderLogUsageModal() {
   logGroup = 'ALL';
-  const activeItems = getItems({}).filter(i => i.status === 'ACTIVE');
+  // Mỹ phẩm theo dõi bằng ngày mua / ngày dùng hết, không ghi từng lượt dùng
+  const activeItems = getItems({}).filter(i => i.status === 'ACTIVE' && i.category !== 'COSMETIC');
   if (!activeItems.length) {
     document.getElementById('modal-log-content').innerHTML = `<p style="color:var(--text-muted);padding:16px 0">Chưa có đồ trong tủ.</p>`;
     return;
@@ -3021,16 +3333,21 @@ function renderLogUsageModal() {
   if (!groups.some(g => g.id === logGroup)) logGroup = 'ALL';
 
   let html = `
-  <div style="padding:8px 0 0">
-    <div class="log-cats" id="log-cats">
-      ${groups.map(g => `<button type="button" class="chip chip-sm${logGroup===g.id?' selected':''}" data-group="${g.id}" onclick="setLogGroup('${g.id}')">${g.label} <span style="opacity:.6">${g.id==='ALL'?sorted.length:counts[g.id]}</span></button>`).join('')}
+  <div>
+    <div class="log-top">
+      <div class="search-wrap" id="log-search-wrap" style="margin-bottom:8px">
+        <input class="form-input" id="log-search" type="text" enterkeyhint="search" autocomplete="off"
+          placeholder="🔍 Tìm nhanh: tên, hãng, mã, màu..." oninput="onLogSearch()">
+        <button type="button" class="search-clear" onclick="clearLogSearch()" aria-label="Xoá tìm kiếm">✕</button>
+      </div>
+      <div class="log-cats" id="log-cats">
+        ${groups.map(g => `<button type="button" class="chip chip-sm${logGroup===g.id?' selected':''}" data-group="${g.id}" onclick="setLogGroup('${g.id}')">${g.label} <span style="opacity:.6">${g.id==='ALL'?sorted.length:counts[g.id]}</span></button>`).join('')}
+      </div>
     </div>
-    <input class="form-input" id="log-search" placeholder="🔍 Tìm theo tên đồ..." oninput="filterLogItems()" style="margin-bottom:10px">
     <div id="log-items" class="gap-8">`;
 
   sorted.forEach(item => {
-    const searchKey = (item.name + ' ' + (item.brand||'') + ' ' + (item.itemCode||'')).toLowerCase();
-    html += `<label class="log-row" data-name="${escHtml(searchKey)}" data-group="${logGroupOf(item)}">
+    html += `<label class="log-row" data-name="${escHtml(itemSearchKey(item))}" data-group="${logGroupOf(item)}">
       <input type="checkbox" name="log-item" value="${item.id}" onchange="onLogCheck(this)" style="width:18px;height:18px;accent-color:var(--primary);flex-shrink:0">
       <span class="log-thumb">${thumbInner(item)}</span>
       <span style="flex:1;min-width:0">
@@ -3061,14 +3378,30 @@ function setLogGroup(id) {
   filterLogItems();
 }
 
+// Gõ tìm thì tìm trong tất cả phân loại, khỏi phải chọn đúng nhóm trước
+function onLogSearch() {
+  const raw = document.getElementById('log-search').value;
+  document.getElementById('log-search-wrap').classList.toggle('has-q', !!raw);
+  if (raw && logGroup !== 'ALL') setLogGroup('ALL');
+  else filterLogItems();
+}
+function clearLogSearch() {
+  const el = document.getElementById('log-search');
+  el.value = '';
+  onLogSearch();
+  el.focus();
+}
+
 // Lọc theo phân loại và ô tìm kiếm. Chỉ ẩn/hiện, nên món đã tick ở phân loại
 // khác vẫn giữ nguyên khi chuyển qua lại.
 function filterLogItems() {
-  const q = (document.getElementById('log-search').value || '').trim().toLowerCase();
+  const q = normText(document.getElementById('log-search').value);
+  const words = q ? q.split(' ') : [];
   let anyVisible = false;
   document.querySelectorAll('#log-items .log-row').forEach(el => {
+    const key = el.dataset.name || '';
     const visible = (logGroup === 'ALL' || el.dataset.group === logGroup) &&
-      (!q || (el.dataset.name || '').includes(q));
+      words.every(w => key.includes(w));
     el.style.display = visible ? 'flex' : 'none';
     if (visible) anyVisible = true;
   });
@@ -3302,7 +3635,7 @@ function renderCheckResult() {
         <div class="item-thumb">${thumbInner(item)}</div>
         <div class="item-info">
           <div class="item-name">${escHtml(item.name)}</div>
-          <div class="item-meta">${count} lần dùng · ${days===null?'Chưa dùng':fmtDaysAgo(getLastUsed(item.id))}${cpw?' · CPW '+formatCurrency(cpw):''}</div>
+          <div class="item-meta">${item.category==='COSMETIC' ? usageSummary(item) : `${count} lần dùng · ${days===null?'Chưa dùng':fmtDaysAgo(getLastUsed(item.id))}${cpw?' · CPW '+formatCurrency(cpw):''}`}</div>
         </div>
       </div>`;
     });
@@ -3385,8 +3718,6 @@ function renderDeclutter() {
       if (item.category === 'COSMETIC') {
         if (exp && exp.days < 0) reason = `<span class="badge badge-danger">Đã hết hạn</span>`;
         else if (exp && exp.urgent) reason = `<span class="badge badge-warning">⏰ ${exp.label}</span>`;
-        else if (count === 0) reason = `<span class="badge badge-muted">Chưa dùng lần nào</span>`;
-        else reason = `<span class="badge badge-warning">Ít dùng</span>`;
       } else {
         if (!days && item.purchaseDate) reason = `<span class="badge badge-warning">Chưa bao giờ dùng</span>`;
         else if (days && days > 90) reason = `<span class="badge badge-warning">Không dùng ${days} ngày</span>`;
@@ -3397,7 +3728,7 @@ function renderDeclutter() {
         <div class="item-thumb" onclick="navigate('detail',{id:'${item.id}'})">${thumbInner(item)}</div>
         <div class="item-info" onclick="navigate('detail',{id:'${item.id}'})">
           <div class="item-name">${escHtml(item.name)}</div>
-          <div class="item-meta">${fmt(item.brand)} · ${count} lần dùng</div>
+          <div class="item-meta">${fmt(item.brand)} · ${usageSummary(item)}</div>
           <div class="item-badges">${reason}</div>
         </div>
         <button class="btn btn-sm btn-secondary" onclick="showDeclutterModal('${item.id}')">Xử lý</button>
@@ -3407,7 +3738,7 @@ function renderDeclutter() {
   }
 
   // Decluttered count
-  const doneCount = DB.items.filter(i => i.status === 'DECLUTTERED').length;
+  const doneCount = getArchivedItems().filter(i => !isUsedUp(i)).length;
   if (doneCount > 0) {
     html += `<div class="info-box" style="margin-top:16px;cursor:pointer" onclick="goToCategory('ARCHIVE')">
       🎊 Đã xử lý <strong>${doneCount} món</strong> từ trước đến nay. Tủ đồ đang ngày càng gọn hơn!
@@ -3432,9 +3763,9 @@ function showDeclutterModal(itemId) {
   let infoHtml = `<div style="background:var(--bg);border-radius:var(--r);padding:12px;margin-bottom:14px">
     <div style="font-weight:600;margin-bottom:6px">${escHtml(item.name)}</div>
     <div style="font-size:13px;color:var(--text-muted)">
-      ${count} lần dùng
+      ${item.category === 'COSMETIC' ? usageSummary(item) : `${count} lần dùng
       ${days !== null ? ` · Dùng gần nhất ${fmtDaysAgo(getLastUsed(itemId))}` : ' · Chưa có ngày dùng'}
-      ${cpw ? ` · CPW ${formatCurrency(cpw)}` : ''}
+      ${cpw ? ` · CPW ${formatCurrency(cpw)}` : ''}`}
       ${exp ? ` · ${exp.label}` : ''}
     </div>
   </div>`;
@@ -3452,23 +3783,24 @@ function showDeclutterModal(itemId) {
       <span class="a-label">Bán lại</span>
       <span class="a-desc">Ghi giá thanh lý</span>
     </button>
+    <button class="action-btn sell" onclick="doDeclutter('${itemId}','CONSIGN')">
+      <span class="a-icon">🏷️</span>
+      <span class="a-label">Ký gửi</span>
+      <span class="a-desc">Gửi bán, chưa chắc bán được</span>
+    </button>
     <button class="action-btn donate" onclick="doDeclutter('${itemId}','DONATE')">
       <span class="a-icon">🤝</span>
       <span class="a-label">Tặng/Cho</span>
       <span class="a-desc">Nhường người cần</span>
     </button>
-    <button class="action-btn recycle" onclick="doDeclutter('${itemId}','RECYCLE')">
-      <span class="a-icon">♻️</span>
-      <span class="a-label">Tái chế</span>
-      <span class="a-desc">Xử lý có trách nhiệm</span>
-    </button>
   </div>
-  <div style="display:flex;gap:8px;margin-top:8px">
-    <button class="btn btn-ghost" style="flex:1" onclick="doDeclutter('${itemId}','DISCARD')">🗑️ Vứt bỏ</button>
-    <button class="btn btn-ghost" style="flex:1" onclick="doDeclutter('${itemId}','MEMORY_KEEP')">📸 Lưu ký ức rồi bỏ</button>
+  <div style="display:flex;gap:6px;margin-top:8px">
+    <button class="btn btn-ghost btn-sm" style="flex:1" onclick="doDeclutter('${itemId}','RECYCLE')">♻️ Tái chế</button>
+    <button class="btn btn-ghost btn-sm" style="flex:1" onclick="doDeclutter('${itemId}','DISCARD')">🗑️ Vứt bỏ</button>
+    <button class="btn btn-ghost btn-sm" style="flex:1" onclick="doDeclutter('${itemId}','MEMORY_KEEP')">📸 Lưu ký ức</button>
   </div>
   <p style="font-size:12px;color:var(--text-muted);margin-top:10px;text-align:center">
-    Món đã xử lý chuyển vào Tủ đồ → 📦 Lưu trữ, giữ nguyên lịch sử dùng.
+    Món đã xử lý chuyển vào Tủ đồ → 📦 Lưu trữ (ký gửi thì vào 🏷️ Ký gửi), giữ nguyên lịch sử dùng.
   </p>`;
 
   document.getElementById('modal-declutter-title').textContent = 'Xử lý: ' + item.name;
@@ -3489,9 +3821,9 @@ function doDeclutter(itemId, action) {
     afterDeclutterChange();
     return;
   }
-  if (action === 'SELL') {
-    // Bán thì hỏi thêm giá thanh lý để tính lại CPW
-    showDisposalForm(itemId, 'SELL');
+  if (action === 'SELL' || action === 'CONSIGN') {
+    // Bán thì hỏi giá thanh lý để tính lại CPW; ký gửi thì hỏi nơi gửi và giá ký gửi
+    showDisposalForm(itemId, action);
     return;
   }
 
@@ -3520,12 +3852,13 @@ function showDisposalForm(itemId, newAction) {
   const action = cur.action || 'SELL';
   const dateVal = (cur.date || new Date().toISOString()).slice(0, 10);
 
-  const actionChips = Object.keys(DISPOSAL_LABELS).map(a =>
+  const actionChips = Object.keys(DISPOSAL_LABELS).filter(a => a !== 'USED_UP' || item.category === 'COSMETIC').map(a =>
     `<div class="chip chip-sm${action===a?' selected':''}" data-val="${a}" onclick="toggleChipSingle('','dp-action',this);onDisposalActionChange()">${DISPOSAL_ICONS[a]} ${DISPOSAL_LABELS[a]}</div>`
   ).join('');
 
+  const isConsignForm = action === 'CONSIGN';
   document.getElementById('modal-declutter-title').textContent =
-    (newAction ? 'Bán lại: ' : 'Thông tin thanh lý: ') + item.name;
+    (newAction ? (isConsignForm ? 'Ký gửi: ' : 'Bán lại: ') : (isConsignForm ? 'Thông tin ký gửi: ' : action === 'USED_UP' ? 'Dùng hết: ' : 'Thông tin thanh lý: ')) + item.name;
   document.getElementById('modal-declutter-body').innerHTML = `
     ${newAction ? '' : `<div class="form-group">
       <label class="form-label">Hình thức</label>
@@ -3537,16 +3870,27 @@ function showDisposalForm(itemId, newAction) {
       <input class="form-input" id="dp-price" type="number" min="0" inputmode="numeric" placeholder="VD: 150000" value="${cur.salePrice || ''}">
       <div class="form-hint">${item.price ? `Giá mua ${formatCurrency(item.price)}. ` : ''}Tiền thu về được trừ vào giá mua để tính CPW thực.</div>
     </div>
+    <div id="dp-consign-group" style="${isConsignForm?'':'display:none'}">
+      <div class="form-group">
+        <label class="form-label">Gửi tại <span class="opt">tùy chọn</span></label>
+        <input class="form-input" id="dp-shop" placeholder="Tên shop, trang, người nhận ký gửi..." value="${escHtml(cur.consignShop || '')}">
+      </div>
+      <div class="form-group">
+        <label class="form-label">Giá ký gửi <span class="opt">tùy chọn</span></label>
+        <input class="form-input" id="dp-ask" type="number" min="0" inputmode="numeric" placeholder="Giá đăng bán, VD: 250000" value="${cur.askPrice || ''}">
+        <div class="form-hint">Chỉ để nhớ. Khi bán được, bạn nhập số tiền thực nhận để tính CPW.</div>
+      </div>
+    </div>
     <div class="form-group">
-      <label class="form-label">Ngày</label>
+      <label class="form-label" id="dp-date-label">${disposalDateLabel(action)}</label>
       <input class="form-input" id="dp-date" type="date" value="${dateVal}">
     </div>
     <div class="form-group">
       <label class="form-label">Ghi chú <span class="opt">tùy chọn</span></label>
-      <input class="form-input" id="dp-notes" placeholder="Bán cho ai, ở đâu..." value="${escHtml(cur.notes || '')}">
+      <input class="form-input" id="dp-notes" placeholder="${isConsignForm ? 'Phí ký gửi, hẹn lấy tiền...' : 'Bán cho ai, ở đâu...'}" value="${escHtml(cur.notes || '')}">
     </div>
     <button class="btn btn-primary btn-full" style="margin-bottom:8px" onclick="submitDisposalForm('${itemId}', ${newAction ? 'true' : 'false'})">
-      ${newAction ? 'Chuyển vào Lưu trữ' : 'Lưu thay đổi'}
+      ${newAction ? (isConsignForm ? 'Chuyển sang Ký gửi' : 'Chuyển vào Lưu trữ') : 'Lưu thay đổi'}
     </button>
     <button class="btn btn-ghost btn-full" onclick="${newAction ? `showDeclutterModal('${itemId}')` : `closeModal('modal-declutter-action')`}">
       ${newAction ? '← Quay lại' : 'Huỷ'}
@@ -3557,6 +3901,42 @@ function showDisposalForm(itemId, newAction) {
 function onDisposalActionChange() {
   const a = document.getElementById('dp-action').value;
   document.getElementById('dp-price-group').style.display = a === 'SELL' ? '' : 'none';
+  document.getElementById('dp-consign-group').style.display = a === 'CONSIGN' ? '' : 'none';
+  document.getElementById('dp-date-label').textContent = disposalDateLabel(a);
+}
+function disposalDateLabel(a) {
+  return a === 'CONSIGN' ? 'Ngày gửi' : a === 'USED_UP' ? 'Ngày dùng hết' : a === 'SELL' ? 'Ngày bán' : 'Ngày';
+}
+
+// Mỹ phẩm dùng hết: ghi ngày dùng hết, có thể thêm luôn sản phẩm mới mua thay
+function showUsedUpForm(itemId) {
+  const item = getItem(itemId);
+  if (!item) return;
+  const days = cosmeticDays(item);
+  document.getElementById('modal-declutter-title').textContent = 'Dùng hết: ' + item.name;
+  document.getElementById('modal-declutter-body').innerHTML = `
+    <div style="background:var(--bg);border-radius:var(--r);padding:12px;margin-bottom:14px;font-size:13px;color:var(--text-muted)">
+      ${item.purchaseDate ? `Mua ngày ${fmtDate(item.purchaseDate)}${days !== null ? `, đã dùng ${days} ngày` : ''}.` : 'Món này chưa có ngày mua. Bạn có thể sửa món để thêm ngày mua, app sẽ tính được dùng bao lâu.'}
+    </div>
+    <div class="form-group">
+      <label class="form-label">Ngày dùng hết</label>
+      <input class="form-input" id="uu-date" type="date" value="${new Date().toISOString().slice(0, 10)}">
+    </div>
+    <button class="btn btn-primary btn-full" style="margin-bottom:8px" onclick="submitUsedUp('${itemId}', true)">✅ Lưu và thêm sản phẩm mới mua</button>
+    <button class="btn btn-secondary btn-full" style="margin-bottom:8px" onclick="submitUsedUp('${itemId}', false)">✅ Chỉ lưu: đã dùng hết</button>
+    <button class="btn btn-ghost btn-full" onclick="closeModal('modal-declutter-action')">Huỷ</button>`;
+  openModal('modal-declutter-action');
+}
+
+function submitUsedUp(itemId, buyNew) {
+  const d = document.getElementById('uu-date').value;
+  const date = d ? new Date(d + 'T12:00:00').toISOString() : new Date().toISOString();
+  markUsedUp(itemId, date);
+  closeModal('modal-declutter-action');
+  const days = cosmeticDays(getItem(itemId));
+  showToast(days !== null ? `✅ Đã dùng hết sau ${days} ngày` : '✅ Đã ghi: dùng hết');
+  if (buyNew) navigate('add', { repurchaseOf: itemId });
+  else afterDeclutterChange();
 }
 
 function submitDisposalForm(itemId, isNew) {
@@ -3568,16 +3948,66 @@ function submitDisposalForm(itemId, isNew) {
   const d = document.getElementById('dp-date').value;
   const date = d ? new Date(d + 'T12:00:00').toISOString() : new Date().toISOString();
   const notes = document.getElementById('dp-notes').value.trim();
+  const consignShop = (document.getElementById('dp-shop').value || '').trim();
+  const askRaw = (document.getElementById('dp-ask').value || '').trim();
+  const askPrice = askRaw ? Math.max(0, Math.round(parseFloat(askRaw)) || 0) : null;
+  const consignExtra = action === 'CONSIGN' ? { consignShop, askPrice } : {};
 
   if (isNew) {
-    saveDeclutter(itemId, action, notes, { salePrice, date });
-    showToast(salePrice ? `💰 Đã bán, thu về ${formatCurrency(salePrice)}` : '💰 Đã chuyển vào Lưu trữ: Bán lại');
+    saveDeclutter(itemId, action, notes, { salePrice, date, ...consignExtra });
+    if (action === 'CONSIGN') showToast('🏷️ Đã chuyển sang Ký gửi');
+    else showToast(salePrice ? `💰 Đã bán, thu về ${formatCurrency(salePrice)}` : '💰 Đã chuyển vào Lưu trữ: Bán lại');
   } else {
-    updateDisposal(itemId, { action, salePrice: action === 'SELL' ? salePrice : null, date, notes });
+    updateDisposal(itemId, { action, salePrice: action === 'SELL' ? salePrice : null, date, notes, ...consignExtra });
     showToast('✓ Đã cập nhật');
   }
   closeModal('modal-declutter-action');
   afterDeclutterChange();
+}
+
+// Món ký gửi đã bán được: nhập số tiền thực nhận (sau phí ký gửi) để tính CPW thực
+function showConsignSoldForm(itemId) {
+  const item = getItem(itemId);
+  if (!item) return;
+  const d = getDisposal(item) || {};
+  document.getElementById('modal-declutter-title').textContent = 'Đã bán: ' + item.name;
+  document.getElementById('modal-declutter-body').innerHTML = `
+    <div class="form-group">
+      <label class="form-label">Số tiền thực nhận <span class="opt">tùy chọn</span></label>
+      <input class="form-input" id="cs-price" type="number" min="0" inputmode="numeric" placeholder="Sau khi trừ phí ký gửi" value="">
+      <div class="form-hint">${d.askPrice ? `Giá ký gửi ${formatCurrency(d.askPrice)}. ` : ''}${item.price ? `Giá mua ${formatCurrency(item.price)}. ` : ''}Tiền nhận được trừ vào giá mua để tính CPW thực.</div>
+    </div>
+    <div class="form-group">
+      <label class="form-label">Ngày bán</label>
+      <input class="form-input" id="cs-date" type="date" value="${new Date().toISOString().slice(0, 10)}">
+    </div>
+    <div class="form-group">
+      <label class="form-label">Ghi chú <span class="opt">tùy chọn</span></label>
+      <input class="form-input" id="cs-notes" placeholder="Phí ký gửi, ngày nhận tiền..." value="${escHtml(d.notes || '')}">
+    </div>
+    <button class="btn btn-primary btn-full" style="margin-bottom:8px" onclick="submitConsignSold('${itemId}')">Lưu: đã bán</button>
+    <button class="btn btn-ghost btn-full" onclick="closeModal('modal-declutter-action')">Huỷ</button>`;
+  openModal('modal-declutter-action');
+}
+
+function submitConsignSold(itemId) {
+  const raw = (document.getElementById('cs-price').value || '').trim();
+  const salePrice = raw ? Math.max(0, Math.round(parseFloat(raw)) || 0) : null;
+  const d = document.getElementById('cs-date').value;
+  const date = d ? new Date(d + 'T12:00:00').toISOString() : new Date().toISOString();
+  markConsignSold(itemId, salePrice, date, document.getElementById('cs-notes').value.trim());
+  closeModal('modal-declutter-action');
+  showToast(salePrice ? `💰 Đã bán, thu về ${formatCurrency(salePrice)}` : '💰 Đã chuyển vào Lưu trữ: Bán lại');
+  afterDeclutterChange();
+}
+
+function confirmConsignReturn(itemId) {
+  const item = getItem(itemId);
+  if (!item) return;
+  if (!confirm(`Lấy "${item.name}" về lại tủ đồ?\n\nLịch sử dùng giữ nguyên.`)) return;
+  restoreItem(itemId);
+  showToast('↩ Đã lấy về tủ đồ');
+  renderDetail(itemId);
 }
 
 function confirmRestore(itemId) {
